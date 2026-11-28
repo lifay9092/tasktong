@@ -1,0 +1,61 @@
+// 统一封装 Tauri invoke，自动解包 ApiResponse
+import { invoke } from '@tauri-apps/api/core'
+import type {
+  ApiResponse,
+  AppSettings,
+  Category,
+  Directory,
+  ParsedTask,
+  SyncResult,
+  Task,
+  Template,
+  WebdavConfig,
+} from './types'
+
+async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const res = await invoke<ApiResponse<T>>(cmd, args)
+  if (!res.success) throw new Error(res.error ?? `${cmd} 失败`)
+  return res.data as T
+}
+
+// ---- 读取 ----
+export const listTasks = () => call<Task[]>('list_tasks')
+export const listDirectories = () => call<Directory[]>('list_directories')
+export const listCategories = () => call<Category[]>('list_categories')
+export const getSettings = () => call<AppSettings>('get_settings')
+export const getCounts = () => call<[number, number, number]>('get_counts')
+
+// ---- 写入 ----
+export const upsertTask = (task: Partial<Task>) => call<Task>('upsert_task', { task })
+export const deleteTask = (id: string) => call<null>('delete_task', { id })
+export const upsertDirectory = (dir: Partial<Directory>) =>
+  call<Directory>('upsert_directory', { dir })
+export const upsertCategory = (cat: Partial<Category>) =>
+  call<Category>('upsert_category', { cat })
+export const saveSettings = (settings: AppSettings) =>
+  call<null>('save_settings', { settings })
+
+// ---- 回收站 ----
+export const listDeletedTasks = () => call<Task[]>('list_deleted_tasks')
+export const restoreTask = (id: string) => call<Task>('restore_task', { id })
+export const purgeTask = (id: string) => call<null>('purge_task', { id })
+export const emptyTrash = () => call<number>('empty_trash')
+
+// ---- 模板 ----
+export const listTemplates = () => call<Template[]>('list_templates')
+export const upsertTemplate = (template: Partial<Template>) =>
+  call<Template>('upsert_template', { template })
+export const deleteTemplate = (id: string) => call<null>('delete_template', { id })
+export const createTaskFromTemplate = (templateId: string, directoryId?: string | null) =>
+  call<Task>('create_task_from_template', { templateId, directoryId: directoryId ?? null })
+
+// ---- 文本解析 / 快捷键 ----
+export const parseTaskText = (text: string) => call<ParsedTask>('parse_task_text', { text })
+export const setGlobalShortcut = (accel: string) => call<string>('set_global_shortcut', { accel })
+export const suspendShortcut = () => call<null>('suspend_shortcut')
+export const resumeShortcut = () => call<null>('resume_shortcut')
+
+// ---- 同步 ----
+export const syncNow = () => invoke<SyncResult>('sync_now')
+export const resyncAll = () => invoke<SyncResult>('resync_all')
+export const testWebdav = (cfg: WebdavConfig) => invoke<string>('test_webdav', { cfg })

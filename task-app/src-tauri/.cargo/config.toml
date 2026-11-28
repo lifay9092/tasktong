@@ -1,0 +1,8 @@
+# 项目级 Cargo 源替换：使用 rsproxy 镜像加速 crates.io 下载。
+# 只影响本项目目录下的构建，不改动全局 ~/.cargo/config.toml。
+# 如你有自己的镜像/代理，可修改或删除本文件。
+[source.crates-io]
+replace-with = "rsproxy"
+
+[source.rsproxy]
+registry = "sparse+https://rsproxy.cn/index/"

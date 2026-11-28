@@ -1,0 +1,353 @@
+//! Tauri 命令层：前端通过 `invoke` 调用这些函数。
+
+use std::sync::{Arc, Mutex};
+
+use tauri::State;
+
+use crate::db::Store;
+use crate::models::*;
+use crate::sync::SyncEngine;
+
+pub struct AppState {
+    pub store: Arc<Mutex<Store>>,
+    pub sync: SyncEngine,
+}
+
+impl AppState {
+    pub fn new_arc(store: Arc<Mutex<Store>>) -> Self {
+        let sync = SyncEngine::new(store.clone());
+        Self { store, sync }
+    }
+}
+
+type R<T> = Result<ApiResponse<T>, String>;
+
+fn ok<T>(data: T) -> R<T> {
+    Ok(ApiResponse::ok(data))
+}
+
+// ==================== 读取 ====================
+
+#[tauri::command]
+pub fn list_tasks(state: State<'_, AppState>) -> R<Vec<Task>> {
+    let store = state.store.lock().unwrap();
+    match store.list_tasks() {
+        Ok(v) => ok(v),
+        Err(e) => Ok(ApiResponse::err(e)),
+    }
+}
+
+#[tauri::command]
+pub fn list_directories(state: State<'_, AppState>) -> R<Vec<Directory>> {
+    let store = state.store.lock().unwrap();
+    match store.list_directories() {
+        Ok(v) => ok(v),
+        Err(e) => Ok(ApiResponse::err(e)),
+    }
+}
+
+#[tauri::command]
+pub fn list_categories(state: State<'_, AppState>) -> R<Vec<Category>> {
+    let store = state.store.lock().unwrap();
+    match store.list_categories() {
+        Ok(v) => ok(v),
+        Err(e) => Ok(ApiResponse::err(e)),
+    }
+}
+
+#[tauri::command]
+pub fn get_settings(state: State<'_, AppState>) -> R<AppSettings> {
+    let store = state.store.lock().unwrap();
+    match store.get_settings() {
+        Ok(v) => ok(v),
+        Err(e) => Ok(ApiResponse::err(e)),
+    }
+}
+
+#[tauri::command]
+pub fn get_counts(state: State<'_, AppState>) -> R<(i64, i64, i64)> {
+    let store = state.store.lock().unwrap();
+    match store.counts() {
+        Ok(v) => ok(v),
+        Err(e) => Ok(ApiResponse::err(e)),
+    }
+}
+
+// ==================== 写入 ====================
+
+#[tauri::command]
+pub fn upsert_task(state: State<'_, AppState>, task: Task) -> R<Task> {
+    let store = state.store.lock().unwrap();
+    match store.upsert_task(task) {
+        Ok(v) => ok(v),
+        Err(e) => Ok(ApiResponse::err(e)),
+    }
+}
+
+#[tauri::command]
+pub fn delete_task(state: State<'_, AppState>, id: String) -> R<()> {
+    let store = state.store.lock().unwrap();
+    match store.delete_task(&id) {
+        Ok(v) => ok(v),
+        Err(e) => Ok(ApiResponse::err(e)),
+    }
+}
+
+#[tauri::command]
+pub fn upsert_directory(state: State<'_, AppState>, dir: Directory) -> R<Directory> {
+    let store = state.store.lock().unwrap();
+    match store.upsert_directory(dir) {
+        Ok(v) => ok(v),
+        Err(e) => Ok(ApiResponse::err(e)),
+    }
+}
+
+// ==================== 回收站 ====================
+
+#[tauri::command]
+pub fn list_deleted_tasks(state: State<'_, AppState>) -> R<Vec<Task>> {
+    let store = state.store.lock().unwrap();
+    match store.list_deleted_tasks() {
+        Ok(v) => ok(v),
+        Err(e) => Ok(ApiResponse::err(e)),
+    }
+}
+
+#[tauri::command]
+pub fn restore_task(state: State<'_, AppState>, id: String) -> R<Task> {
+    let store = state.store.lock().unwrap();
+    match store.restore_task(&id) {
+        Ok(v) => ok(v),
+        Err(e) => Ok(ApiResponse::err(e)),
+    }
+}
+
+#[tauri::command]
+pub fn purge_task(state: State<'_, AppState>, id: String) -> R<()> {
+    let store = state.store.lock().unwrap();
+    match store.purge_task(&id) {
+        Ok(v) => ok(v),
+        Err(e) => Ok(ApiResponse::err(e)),
+    }
+}
+
+#[tauri::command]
+pub fn empty_trash(state: State<'_, AppState>) -> R<usize> {
+    let store = state.store.lock().unwrap();
+    match store.empty_trash() {
+        Ok(v) => ok(v),
+        Err(e) => Ok(ApiResponse::err(e)),
+    }
+}
+
+#[tauri::command]
+pub fn upsert_category(state: State<'_, AppState>, cat: Category) -> R<Category> {
+    let store = state.store.lock().unwrap();
+    match store.upsert_category(cat) {
+        Ok(v) => ok(v),
+        Err(e) => Ok(ApiResponse::err(e)),
+    }
+}
+
+#[tauri::command]
+pub fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> R<()> {
+    let store = state.store.lock().unwrap();
+    // 地址/数据目录变化 → 同步游标归零，保证数据会重新推送到新位置
+    let endpoint_changed = match store.get_settings() {
+        Ok(old) => {
+            old.webdav.url.trim_end_matches('/') != settings.webdav.url.trim_end_matches('/')
+                || old.webdav.dir.trim_matches('/') != settings.webdav.dir.trim_matches('/')
+        }
+        Err(_) => false,
+    };
+    match store.set_settings(&settings) {
+        Ok(()) => {
+            if endpoint_changed {
+                if let Err(e) = store.reset_sync_cursor() {
+                    return Ok(ApiResponse::err(e));
+                }
+            }
+            ok(())
+        }
+        Err(e) => Ok(ApiResponse::err(e)),
+    }
+}
+
+// ==================== 模板 ====================
+
+#[tauri::command]
+pub fn list_templates(state: State<'_, AppState>) -> R<Vec<Template>> {
+    let store = state.store.lock().unwrap();
+    match store.list_templates() {
+        Ok(v) => ok(v),
+        Err(e) => Ok(ApiResponse::err(e)),
+    }
+}
+
+#[tauri::command]
+pub fn upsert_template(state: State<'_, AppState>, template: Template) -> R<Template> {
+    let store = state.store.lock().unwrap();
+    match store.upsert_template(template) {
+        Ok(v) => ok(v),
+        Err(e) => Ok(ApiResponse::err(e)),
+    }
+}
+
+#[tauri::command]
+pub fn delete_template(state: State<'_, AppState>, id: String) -> R<()> {
+    let store = state.store.lock().unwrap();
+    match store.delete_template(&id) {
+        Ok(v) => ok(v),
+        Err(e) => Ok(ApiResponse::err(e)),
+    }
+}
+
+/// 从模板创建任务；directory_id 可覆盖模板里的目录（如当前选中目录）
+#[tauri::command]
+pub fn create_task_from_template(
+    state: State<'_, AppState>,
+    template_id: String,
+    directory_id: Option<String>,
+) -> R<Task> {
+    let store = state.store.lock().unwrap();
+    let tpl = match store.get_template(&template_id) {
+        Ok(Some(t)) => t,
+        Ok(None) => return Ok(ApiResponse::err("模板不存在")),
+        Err(e) => return Ok(ApiResponse::err(e)),
+    };
+
+    // 子任务需要新 id，避免与模板共享
+    let subtasks: Vec<Subtask> = tpl
+        .subtasks
+        .iter()
+        .enumerate()
+        .map(|(i, s)| Subtask {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: s.name.clone(),
+            done: false,
+            sort_order: i as i64,
+            task_id: s.task_id.clone(),
+        })
+        .collect();
+
+    let task = Task {
+        id: String::new(),
+        name: tpl.name.clone(),
+        description: tpl.description.clone(),
+        attachments: vec![],
+        directory_id: directory_id.or(tpl.directory_id.clone()),
+        category_id: tpl.category_id.clone(),
+        priority: tpl.priority.clone(),
+        due_date: None,
+        due_time: None,
+        remind_before: tpl.remind_before,
+        remind_enabled: tpl.remind_enabled,
+        subtasks,
+        status: TaskStatus::Todo,
+        tags: tpl.tags.clone(),
+        sort_order: 0,
+        created_at: String::new(),
+        updated_at: String::new(),
+        deleted: false,
+    };
+
+    match store.upsert_task(task) {
+        Ok(t) => ok(t),
+        Err(e) => Ok(ApiResponse::err(e)),
+    }
+}
+
+// ==================== 全局快捷键 ====================
+
+#[tauri::command]
+pub fn set_global_shortcut(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    accel: String,
+) -> R<String> {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+
+    let _ = app.global_shortcut().unregister_all();
+    let trimmed = accel.trim().to_string();
+
+    if !trimmed.is_empty() {
+        match trimmed.parse::<tauri_plugin_global_shortcut::Shortcut>() {
+            Ok(sc) => {
+                if let Err(e) = app.global_shortcut().register(sc) {
+                    return Ok(ApiResponse::err(format!("快捷键注册失败：{e}")));
+                }
+            }
+            Err(e) => return Ok(ApiResponse::err(format!("快捷键格式无效：{e}"))),
+        }
+    }
+
+    let store = state.store.lock().unwrap();
+    match store.get_settings() {
+        Ok(mut s) => {
+            s.shortcut = trimmed.clone();
+            if let Err(e) = store.set_settings(&s) {
+                return Ok(ApiResponse::err(e));
+            }
+        }
+        Err(e) => return Ok(ApiResponse::err(e)),
+    }
+    ok(trimmed)
+}
+
+/// 临时挂起全局快捷键（录制时用，不落库）
+#[tauri::command]
+pub fn suspend_shortcut(app: tauri::AppHandle) -> R<()> {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+    let _ = app.global_shortcut().unregister_all();
+    ok(())
+}
+
+/// 恢复全局快捷键（从设置读取，重新注册）
+#[tauri::command]
+pub fn resume_shortcut(app: tauri::AppHandle, state: State<'_, AppState>) -> R<()> {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+    let accel = {
+        let store = state.store.lock().unwrap();
+        store.get_settings().map(|s| s.shortcut).unwrap_or_default()
+    };
+    if !accel.trim().is_empty() {
+        if let Ok(sc) = accel.parse::<tauri_plugin_global_shortcut::Shortcut>() {
+            let _ = app.global_shortcut().register(sc);
+        }
+    }
+    ok(())
+}
+
+// ==================== 文本解析 ====================
+
+#[tauri::command]
+pub fn parse_task_text(text: String) -> R<crate::parse::ParsedTask> {
+    ok(crate::parse::parse_task_text(&text))
+}
+
+// ==================== 同步 ====================
+
+#[tauri::command]
+pub async fn sync_now(state: State<'_, AppState>) -> Result<SyncResult, String> {
+    let cfg = {
+        let store = state.store.lock().unwrap();
+        store.get_settings()?.webdav
+    };
+    state.sync.sync(&cfg).await
+}
+
+/// 重置推送游标后全量同步（换目录/换服务器/数据不一致时用）
+#[tauri::command]
+pub async fn resync_all(state: State<'_, AppState>) -> Result<SyncResult, String> {
+    let cfg = {
+        let store = state.store.lock().unwrap();
+        store.reset_sync_cursor()?;
+        store.get_settings()?.webdav
+    };
+    state.sync.sync(&cfg).await
+}
+
+#[tauri::command]
+pub async fn test_webdav(cfg: WebdavConfig) -> Result<String, String> {
+    SyncEngine::test_connection(&cfg).await
+}

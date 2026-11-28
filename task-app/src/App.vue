@@ -1,0 +1,1321 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import QuickAdd from './components/QuickAdd.vue'
+import DirectoryTree from './components/DirectoryTree.vue'
+import TaskList from './components/TaskList.vue'
+import TaskDrawer from './components/TaskDrawer.vue'
+import CategoryManager from './components/CategoryManager.vue'
+import CalendarView from './components/CalendarView.vue'
+import BoardView from './components/BoardView.vue'
+import TrashDialog from './components/TrashDialog.vue'
+import TemplateManager from './components/TemplateManager.vue'
+import SubtaskListDialog from './components/SubtaskListDialog.vue'
+import { listen } from '@tauri-apps/api/event'
+import * as api from './api'
+import { confirmAction, promptText } from './dialog'
+import { applyTheme, cachedTheme, watchSystemTheme, type Theme } from './theme'
+import type { AppSettings, Category, Directory, GroupBy, Task, Template, ViewMode, ViewPrefs } from './types'
+
+const tasks = ref<Task[]>([])
+const directories = ref<Directory[]>([])
+const categories = ref<Category[]>([])
+const templates = ref<Template[]>([])
+const settings = ref<AppSettings | null>(null)
+const selectedDir = ref<string | null>(null)
+const loading = ref(false)
+const syncMsg = ref('')
+
+// 任务详情抽屉 / 分类管理
+const openTaskId = ref<string | null>(null)
+const showCategories = ref(false)
+const openTask = computed(() => tasks.value.find((t) => t.id === openTaskId.value) ?? null)
+
+// 视图与筛选（持久化到 settings.view_prefs）
+const viewMode = ref<ViewMode>('list')
+const boardGroupBy = ref<GroupBy>('status')
+const filters = ref<{
+  keyword: string
+  categoryId: string | null
+  status: string | null
+  priority: string | null
+  due: string | null
+  scope: 'dir' | 'all'
+}>({
+  keyword: '',
+  categoryId: null,
+  status: null,
+  priority: null,
+  due: null,
+  scope: 'dir',
+})
+
+// 批量选择
+const selectMode = ref(false)
+const selectedIds = ref<Set<string>>(new Set())
+
+// 回收站
+const showTrash = ref(false)
+// 模板
+const showTemplates = ref(false)
+// 子任务总览
+const showSubtasks = ref(false)
+
+const quickAdd = ref<InstanceType<typeof QuickAdd>>()
+
+// ---------- 派生 ----------
+/** 当前目录范围内（含子目录）的任务；scope=all 时忽略目录 */
+const dirScopedTasks = computed(() => {
+  if (filters.value.scope === 'all' || selectedDir.value === null) return tasks.value
+  const ids = new Set<string>()
+  const collect = (pid: string) => {
+    ids.add(pid)
+    for (const d of directories.value) if (d.parent_id === pid) collect(d.id)
+  }
+  collect(selectedDir.value)
+  return tasks.value.filter((t) => t.directory_id && ids.has(t.directory_id))
+})
+
+/** 再应用筛选条件（关键字 / 分类 / 状态 / 优先级 / 到期） */
+const visibleTasks = computed(() => {
+  const kw = filters.value.keyword.trim().toLowerCase()
+  const today = new Date()
+  const iso = (d: Date) =>
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+  const todayStr = iso(today)
+  const in7 = new Date(today)
+  in7.setDate(today.getDate() + 7)
+  const weekStr = iso(in7)
+
+  return dirScopedTasks.value.filter((t) => {
+    if (filters.value.categoryId && t.category_id !== filters.value.categoryId) return false
+    if (filters.value.status && (t.status ?? 'todo') !== filters.value.status) return false
+    if (filters.value.priority && (t.priority ?? 'medium') !== filters.value.priority) return false
+
+    if (filters.value.due) {
+      const d = t.due_date
+      const done = t.status === 'done'
+      switch (filters.value.due) {
+        case 'none':
+          if (d) return false
+          break
+        case 'overdue':
+          if (!d || done || d >= todayStr) return false
+          break
+        case 'today':
+          if (d !== todayStr) return false
+          break
+        case 'week':
+          if (!d || d < todayStr || d > weekStr) return false
+          break
+      }
+    }
+
+    if (kw) {
+      const haystack = [t.name, t.description ?? '', ...(t.tags ?? [])].join(' ').toLowerCase()
+      if (!haystack.includes(kw)) return false
+    }
+    return true
+  })
+})
+
+const hasActiveFilter = computed(
+  () =>
+    !!filters.value.keyword ||
+    !!filters.value.categoryId ||
+    !!filters.value.status ||
+    !!filters.value.priority ||
+    !!filters.value.due,
+)
+
+function clearFilters() {
+  // 一键清除：所有筛选（含关键字）都清空
+  filters.value = {
+    keyword: '',
+    categoryId: null,
+    status: null,
+    priority: null,
+    due: null,
+    scope: 'dir',
+  }
+}
+
+const doneCount = computed(() => visibleTasks.value.filter((t) => t.status === 'done').length)
+
+// ---------- 加载 ----------
+async function reload() {
+  loading.value = true
+  try {
+    const [t, d, c, tpl] = await Promise.all([
+      api.listTasks(),
+      api.listDirectories(),
+      api.listCategories(),
+      api.listTemplates(),
+    ])
+    tasks.value = t
+    directories.value = d
+    categories.value = c
+    templates.value = tpl
+  } catch (e) {
+    console.error(e)
+    syncMsg.value = String(e)
+  } finally {
+    loading.value = false
+  }
+}
+
+onMounted(async () => {
+  await reload()
+  try {
+    settings.value = await api.getSettings()
+    applyViewPrefs(settings.value.view_prefs)
+    applyTheme((settings.value.theme as Theme) || cachedTheme())
+  } catch (e) {
+    console.error(e)
+  }
+  window.addEventListener('keydown', onKey)
+  unlistenSystemTheme = watchSystemTheme(() => (settings.value?.theme as Theme) ?? cachedTheme())
+  // 后台提醒触发时刷新列表（例如任务转为过期状态）
+  unlistenReminder = await listen('task-reminder', () => {
+    reload()
+  })
+  // 全局快捷键：聚焦快速录入
+  unlistenFocus = await listen('focus-quick-add', () => {
+    quickAdd.value?.focus()
+  })
+})
+
+let unlistenReminder: (() => void) | undefined
+let unlistenSystemTheme: (() => void) | undefined
+let unlistenFocus: (() => void) | undefined
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', onKey)
+  unlistenReminder?.()
+  unlistenSystemTheme?.()
+  unlistenFocus?.()
+})
+
+// ---------- 视图偏好 ----------
+function applyViewPrefs(prefs: unknown) {
+  const p = (prefs ?? {}) as ViewPrefs
+  if (p.view) viewMode.value = p.view
+  if (p.boardGroupBy) boardGroupBy.value = p.boardGroupBy
+  if (p.filters) {
+    filters.value = {
+      // 关键字不跨会话保留（避免上次搜索把新任务"藏起来"）
+      keyword: '',
+      categoryId: p.filters.categoryId ?? null,
+      status: p.filters.status ?? null,
+      priority: p.filters.priority ?? null,
+      due: p.filters.due ?? null,
+      scope: p.filters.scope ?? 'dir',
+    }
+  }
+}
+
+let prefsTimer: number | undefined
+function persistViewPrefs() {
+  if (!settings.value) return
+  window.clearTimeout(prefsTimer)
+  prefsTimer = window.setTimeout(async () => {
+    if (!settings.value) return
+    const prefs: ViewPrefs = {
+      view: viewMode.value,
+      boardGroupBy: boardGroupBy.value,
+      // 关键字属于临时搜索，不入库
+      filters: {
+        categoryId: filters.value.categoryId,
+        status: filters.value.status,
+        priority: filters.value.priority,
+        due: filters.value.due,
+        scope: filters.value.scope,
+      },
+    }
+    const next: AppSettings = { ...settings.value, view_prefs: prefs as unknown as Record<string, unknown> }
+    settings.value = next
+    try {
+      await api.saveSettings(next)
+    } catch (e) {
+      console.error('保存视图偏好失败', e)
+    }
+  }, 400)
+}
+
+watch([viewMode, boardGroupBy, filters], persistViewPrefs, { deep: true })
+
+function onKey(e: KeyboardEvent) {
+  if (recording.value) return // 录制快捷键时不触发应用内快捷键
+  // Ctrl/Cmd + N：聚焦快速录入（应用内快捷键）
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
+    e.preventDefault()
+    quickAdd.value?.focus()
+  }
+}
+
+// ---------- 任务操作 ----------
+/** 统一包裹写操作，失败时把错误显示到顶栏（避免静默失败） */
+async function guard(label: string, fn: () => Promise<void>) {
+  try {
+    await fn()
+  } catch (e) {
+    console.error(label, e)
+    syncMsg.value = `${label}失败：${e instanceof Error ? e.message : e}`
+  }
+}
+
+async function onCreate(task: Partial<Task>) {
+  if (!task.directory_id && selectedDir.value) task.directory_id = selectedDir.value
+  // 新任务按设置决定是否默认开启提醒（开启时跟随全局档位）
+  if (task.remind_enabled === undefined) {
+    const def = settings.value?.reminder?.default_enabled ?? false
+    task.remind_enabled = def
+    if (def && task.remind_before === undefined) task.remind_before = null
+  }
+  await guard('创建任务', async () => {
+    const created = await api.upsertTask(task)
+    await reload()
+    // 若新任务被当前筛选/目录挡住，明确告知用户（避免误以为"没创建成功"）
+    if (created && !visibleTasks.value.some((t) => t.id === created.id)) {
+      syncMsg.value = `已创建「${created.name}」，但被当前筛选或目录隐藏`
+    } else {
+      syncMsg.value = ''
+    }
+  })
+}
+
+async function onToggle(task: Task) {
+  await guard('更新任务', async () => {
+    await api.upsertTask({ ...task, status: task.status === 'done' ? 'todo' : 'done' })
+    await reload()
+  })
+}
+
+async function onRemove(task: Task) {
+  await guard('删除任务', async () => {
+    await api.deleteTask(task.id)
+    if (openTaskId.value === task.id) openTaskId.value = null
+    await reload()
+  })
+}
+
+// ---------- 详情抽屉 ----------
+async function onDrawerSave(task: Task) {
+  await guard('保存任务', async () => {
+    await api.upsertTask(task)
+    await reload()
+  })
+}
+
+async function onDrawerRemove(task: Task) {
+  await guard('删除任务', async () => {
+    await api.deleteTask(task.id)
+    openTaskId.value = null
+    await reload()
+  })
+}
+
+function onOpenTask(task: Task) {
+  openTaskId.value = task.id
+}
+
+/** 从子任务跳转到关联任务 */
+function onOpenLinkedTask(id: string) {
+  openTaskId.value = id
+}
+
+/** 看板拖拽：改分组字段 */
+async function onBoardMove(payload: { task: Task; field: string; value: string | null }) {
+  await guard('移动任务', async () => {
+    await api.upsertTask({ ...payload.task, [payload.field]: payload.value })
+    await reload()
+  })
+}
+
+// ---------- 模板 ----------
+async function onUseTemplate(tpl: Template) {
+  await guard('按模板创建任务', async () => {
+    const created = await api.createTaskFromTemplate(tpl.id, selectedDir.value)
+    showTemplates.value = false
+    await reload()
+    syncMsg.value = `已按模板「${tpl.name}」创建任务`
+    if (created && !visibleTasks.value.some((t) => t.id === created.id)) {
+      syncMsg.value = `已创建「${created.name}」，但被当前筛选或目录隐藏`
+    }
+  })
+}
+
+// ---------- 批量选择 ----------
+function toggleSelectMode() {
+  selectMode.value = !selectMode.value
+  if (!selectMode.value) selectedIds.value = new Set()
+}
+
+function toggleSelect(t: Task) {
+  const s = new Set(selectedIds.value)
+  if (s.has(t.id)) s.delete(t.id)
+  else s.add(t.id)
+  selectedIds.value = s
+}
+
+function selectAllVisible() {
+  selectedIds.value = new Set(visibleTasks.value.map((t) => t.id))
+}
+
+function clearSelection() {
+  selectedIds.value = new Set()
+}
+
+const selectedTasks = computed(() => tasks.value.filter((t) => selectedIds.value.has(t.id)))
+
+const batchDue = ref('')
+const batchDir = ref<string>('')
+const batchCat = ref<string>('')
+
+async function batchApply(fn: (t: Task) => Partial<Task>, label: string) {
+  const targets = selectedTasks.value
+  if (!targets.length) return
+  await guard(label, async () => {
+    for (const t of targets) {
+      await api.upsertTask({ ...t, ...fn(t) })
+    }
+    clearSelection()
+    selectMode.value = false
+    await reload()
+  })
+}
+
+function batchComplete() {
+  batchApply(() => ({ status: 'done' }), '批量完成')
+}
+
+function batchReopen() {
+  batchApply(() => ({ status: 'todo' }), '批量取消完成')
+}
+
+async function batchDelete() {
+  const targets = selectedTasks.value
+  if (!targets.length) return
+  if (!(await confirmAction(`删除选中的 ${targets.length} 个任务？（可在回收站恢复）`))) return
+  await guard('批量删除', async () => {
+    for (const t of targets) await api.deleteTask(t.id)
+    clearSelection()
+    selectMode.value = false
+    await reload()
+  })
+}
+
+function batchMoveDir() {
+  if (!batchDir.value) return
+  const dirId = batchDir.value === '__none__' ? null : batchDir.value
+  batchApply(() => ({ directory_id: dirId }), '批量移动目录').then(() => (batchDir.value = ''))
+}
+
+function batchMoveCat() {
+  if (!batchCat.value) return
+  const catId = batchCat.value === '__none__' ? null : batchCat.value
+  batchApply(() => ({ category_id: catId }), '批量改分类').then(() => (batchCat.value = ''))
+}
+
+function batchSetDue() {
+  if (!batchDue.value) return
+  batchApply(() => ({ due_date: batchDue.value }), '批量改到期').then(() => (batchDue.value = ''))
+}
+
+// ---------- 目录操作 ----------
+async function onCreateDir(payload: { parentId: string | null; name: string }) {
+  await guard('创建目录', async () => {
+    await api.upsertDirectory({ name: payload.name, parent_id: payload.parentId })
+    await reload()
+  })
+}
+
+async function onRenameDir(dir: Directory) {
+  const name = await promptText('重命名目录', dir.name)
+  if (!name || name === dir.name) return
+  await guard('重命名目录', async () => {
+    await api.upsertDirectory({ ...dir, name })
+    await reload()
+  })
+}
+
+async function onRemoveDir(dir: Directory) {
+  if (!(await confirmAction(`删除目录「${dir.name}」？（任务不会被删除）`))) return
+  await guard('删除目录', async () => {
+    await api.upsertDirectory({ ...dir, deleted: true })
+    if (selectedDir.value === dir.id) selectedDir.value = null
+    await reload()
+  })
+}
+
+// ---------- 同步 ----------
+async function doSync() {
+  syncMsg.value = '同步中…'
+  try {
+    const r = await api.syncNow()
+    syncMsg.value = `拉取 ${r.pulled} / 推送 ${r.pushed} / 冲突 ${r.conflicts}`
+    await reload()
+  } catch (e) {
+    syncMsg.value = `同步失败：${e}`
+  }
+}
+
+// ---------- 设置弹窗 ----------
+const showSettings = ref(false)
+const draft = ref<AppSettings | null>(null)
+const testResult = ref('')
+const resyncMsg = ref('')
+
+function openSettings() {
+  draft.value = settings.value
+    ? JSON.parse(JSON.stringify(settings.value))
+      : {
+        webdav: { url: '', username: '', password: '', dir: 'task-app' },
+        sync: { mode: 'auto', poll_interval_sec: 20, conflict: 'lastWrite' },
+        reminder: {
+          offsets: [10],
+          default_enabled: false,
+          dnd_enabled: false,
+          dnd_start: '22:00',
+          dnd_end: '08:00',
+        },
+        shortcut: 'CmdOrCtrl+Shift+N',
+        theme: 'system',
+        view_prefs: {},
+      }
+  testResult.value = ''
+  shortcutDraft.value = draft.value?.shortcut ?? ''
+  shortcutMsg.value = ''
+  showSettings.value = true
+}
+
+async function testConnection() {
+  if (!draft.value) return
+  testResult.value = '测试中…'
+  try {
+    testResult.value = await api.testWebdav(draft.value.webdav)
+  } catch (e) {
+    testResult.value = `失败：${e}`
+  }
+}
+
+/** 保存当前草稿并全量重新上传（重置推送游标） */
+async function doResync() {
+  if (!draft.value) return
+  resyncMsg.value = '全量同步中…'
+  try {
+    await api.saveSettings(draft.value)
+    settings.value = draft.value
+    const r = await api.resyncAll()
+    resyncMsg.value = `完成：推送 ${r.pushed} / 拉取 ${r.pulled} / 冲突 ${r.conflicts}`
+    await reload()
+  } catch (e) {
+    resyncMsg.value = `失败：${e}`
+  }
+}
+
+async function saveSettings() {
+  if (!draft.value) return
+  await api.saveSettings(draft.value)
+  settings.value = draft.value
+  applyTheme((draft.value.theme as Theme) || 'system')
+  showSettings.value = false
+  syncMsg.value = '设置已保存'
+}
+
+// ---------- 全局快捷键 ----------
+const shortcutDraft = ref('')
+const shortcutMsg = ref('')
+const recording = ref(false)
+
+/** 把键盘事件转换为 Tauri 加速器字符串 */
+function accelFromEvent(e: KeyboardEvent): string | null {
+  const k = e.key
+  if (['Control', 'Shift', 'Alt', 'Meta'].includes(k)) return null // 只按了修饰键
+  const parts: string[] = []
+  if (e.ctrlKey || e.metaKey) parts.push('CmdOrCtrl')
+  if (e.altKey) parts.push('Alt')
+  if (e.shiftKey) parts.push('Shift')
+  if (!parts.length) return null // 至少要有修饰键，避免占用普通按键
+  let key = ''
+  const code = e.code || ''
+  if (/^Key[A-Z]$/.test(code)) key = code.slice(3)
+  else if (/^Digit[0-9]$/.test(code)) key = code.slice(5)
+  else if (/^F\d{1,2}$/.test(code)) key = code
+  else {
+    const map: Record<string, string> = {
+      ' ': 'Space', ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right',
+      Enter: 'Enter', Escape: 'Escape', Tab: 'Tab', Backspace: 'Backspace', Delete: 'Delete',
+      Home: 'Home', End: 'End', PageUp: 'PageUp', PageDown: 'PageDown',
+    }
+    key = map[k] ?? (k.length === 1 ? k.toUpperCase() : '')
+  }
+  if (!key) return null
+  parts.push(key)
+  return parts.join('+')
+}
+
+function startRecord() {
+  recording.value = true
+  shortcutMsg.value = '请按下组合键（Esc 取消）'
+  // 临时挂起当前快捷键，避免按下"当前组合键"时被系统拦截
+  api.suspendShortcut().catch(() => {})
+  window.addEventListener('keydown', onRecordKey, true)
+}
+
+function stopRecord() {
+  const wasRecording = recording.value
+  recording.value = false
+  window.removeEventListener('keydown', onRecordKey, true)
+  // 恢复原快捷键（若已 apply 新值，会以新值为准另外注册）
+  if (wasRecording) api.resumeShortcut().catch(() => {})
+}
+
+function onRecordKey(e: KeyboardEvent) {
+  if (!recording.value) return
+  e.preventDefault()
+  e.stopPropagation()
+  if (e.key === 'Escape') {
+    stopRecord()
+    shortcutMsg.value = '已取消录制'
+    return
+  }
+  const accel = accelFromEvent(e)
+  if (!accel) return // 还在按修饰键，继续等
+  shortcutDraft.value = accel
+  stopRecord()
+  shortcutMsg.value = `已录制：${accel}，点"应用"生效`
+}
+
+function clearShortcut() {
+  shortcutDraft.value = ''
+  shortcutMsg.value = '已清空，点"应用"以关闭快捷键'
+}
+
+async function applyShortcut() {
+  shortcutMsg.value = '应用中…'
+  try {
+    const v = await api.setGlobalShortcut(shortcutDraft.value)
+    if (settings.value) settings.value.shortcut = v
+    shortcutMsg.value = v ? `已生效：${v}` : '已关闭快捷键'
+  } catch (e) {
+    shortcutMsg.value = `失败：${e instanceof Error ? e.message : e}`
+  }
+}
+
+/** 关闭设置弹窗：撤销未保存的主题预览 */
+function closeSettings() {
+  stopRecord()
+  if (settings.value) applyTheme((settings.value.theme as Theme) || 'system')
+  showSettings.value = false
+}
+
+/** 主题即时预览（保存时入库） */
+function onThemeChange(v: string) {
+  if (!draft.value) return
+  draft.value.theme = v
+  applyTheme(v as Theme)
+}
+
+/** 提前提醒档位（分钟）多选 */
+const OFFSET_PRESETS = [5, 10, 30, 60, 1440]
+const offsetLabel = (m: number) => (m >= 1440 ? `${m / 1440} 天` : m >= 60 ? `${m / 60} 小时` : `${m} 分钟`)
+
+function hasOffset(m: number): boolean {
+  return !!draft.value?.reminder.offsets.includes(m)
+}
+
+function toggleOffset(m: number) {
+  if (!draft.value) return
+  const set = new Set(draft.value.reminder.offsets)
+  if (set.has(m)) set.delete(m)
+  else set.add(m)
+  draft.value.reminder.offsets = [...set].sort((a, b) => a - b)
+}
+</script>
+
+<template>
+  <div class="app">
+    <!-- 顶部栏 -->
+    <header class="topbar">
+      <div class="brand">☁️ 云任务</div>
+      <div class="stats">
+        共 {{ tasks.length }} 条 · 已完成 {{ doneCount }}
+      </div>
+      <div class="spacer"></div>
+      <span class="sync-msg">{{ syncMsg }}</span>
+      <button @click="showCategories = true">分类</button>
+      <button @click="showTemplates = true">模板</button>
+      <button @click="showSubtasks = true">子任务</button>
+      <button @click="showTrash = true">回收站</button>
+      <button @click="doSync">同步</button>
+      <button @click="openSettings">设置</button>
+    </header>
+
+    <div class="body">
+      <DirectoryTree
+        :directories="directories"
+        :selected-id="selectedDir"
+        @select="selectedDir = $event"
+        @create="onCreateDir"
+        @rename="onRenameDir"
+        @remove="onRemoveDir"
+      />
+
+      <main class="content">
+        <QuickAdd
+          ref="quickAdd"
+          :directories="directories"
+          :categories="categories"
+          :templates="templates"
+          :default-directory-id="selectedDir"
+          @create="onCreate"
+          @use-template="onUseTemplate"
+        />
+
+        <!-- 视图切换 + 筛选栏 -->
+        <div class="toolbar">
+          <span class="scope">{{ selectedDir ? directories.find((d) => d.id === selectedDir)?.name : '全部任务' }}</span>
+
+          <div class="segmented">
+            <button :class="{ on: viewMode === 'list' }" @click="viewMode = 'list'">列表</button>
+            <button :class="{ on: viewMode === 'calendar' }" @click="viewMode = 'calendar'">日历</button>
+            <button :class="{ on: viewMode === 'board' }" @click="viewMode = 'board'">看板</button>
+          </div>
+
+          <select v-if="viewMode === 'board'" v-model="boardGroupBy" class="group-select" title="看板分组维度">
+            <option value="status">按状态</option>
+            <option value="category">按分类</option>
+            <option value="priority">按优先级</option>
+            <option value="directory">按目录</option>
+          </select>
+
+          <input v-model="filters.keyword" class="kw" placeholder="搜索名称/描述/标签…" />
+          <select v-model="filters.categoryId">
+            <option :value="null">全部分类</option>
+            <option v-for="c in categories" :key="c.id" :value="c.id">{{ c.icon ? c.icon + ' ' : '' }}{{ c.name }}</option>
+          </select>
+          <select v-model="filters.status">
+            <option :value="null">全部状态</option>
+            <option value="todo">待办</option>
+            <option value="doing">进行中</option>
+            <option value="done">已完成</option>
+          </select>
+          <select v-model="filters.priority">
+            <option :value="null">全部优先级</option>
+            <option value="high">高</option>
+            <option value="medium">中</option>
+            <option value="low">低</option>
+          </select>
+          <select v-model="filters.due">
+            <option :value="null">全部到期</option>
+            <option value="overdue">已逾期</option>
+            <option value="today">今天</option>
+            <option value="week">未来 7 天</option>
+            <option value="none">无期限</option>
+          </select>
+          <select v-model="filters.scope" title="搜索范围">
+            <option value="dir">当前目录</option>
+            <option value="all">全部目录</option>
+          </select>
+          <button v-if="hasActiveFilter" class="clear" @click="clearFilters">清除</button>
+          <span class="spacer"></span>
+          <button :class="{ on: selectMode }" class="batch-toggle" @click="toggleSelectMode">
+            {{ selectMode ? '退出批量' : '批量' }}
+          </button>
+        </div>
+
+        <!-- 批量操作栏 -->
+        <div v-if="selectMode" class="batchbar">
+          <span class="sel-count">已选 {{ selectedIds.size }} 条</span>
+          <button class="link" @click="selectAllVisible">全选</button>
+          <button class="link" @click="clearSelection">取消选择</button>
+          <span class="divider"></span>
+          <button :disabled="!selectedIds.size" @click="batchComplete">标记完成</button>
+          <button :disabled="!selectedIds.size" @click="batchReopen">取消完成</button>
+          <select v-model="batchDir" :disabled="!selectedIds.size" title="移动到目录">
+            <option value="">移动到目录…</option>
+            <option value="__none__">（无目录）</option>
+            <option v-for="d in directories" :key="d.id" :value="d.id">{{ d.name }}</option>
+          </select>
+          <button :disabled="!batchDir" @click="batchMoveDir">应用</button>
+          <select v-model="batchCat" :disabled="!selectedIds.size" title="改分类">
+            <option value="">改分类…</option>
+            <option value="__none__">（无分类）</option>
+            <option v-for="c in categories" :key="c.id" :value="c.id">{{ c.name }}</option>
+          </select>
+          <button :disabled="!batchCat" @click="batchMoveCat">应用</button>
+          <input v-model="batchDue" type="date" :disabled="!selectedIds.size" title="改到期日" />
+          <button :disabled="!batchDue" @click="batchSetDue">应用</button>
+          <button class="danger" :disabled="!selectedIds.size" @click="batchDelete">删除</button>
+        </div>
+
+        <div v-if="loading" class="loading">加载中…</div>
+
+        <!-- 筛选把内容全挡住了：显式提示，避免误以为任务丢失 -->
+        <div v-else-if="hasActiveFilter && tasks.length > 0 && visibleTasks.length === 0" class="filter-empty">
+          <span>当前筛选条件下没有任务（共 {{ tasks.length }} 条被隐藏）</span>
+          <button class="link" @click="clearFilters">清除筛选</button>
+        </div>
+
+        <TaskList
+          v-else-if="viewMode === 'list'"
+          :tasks="visibleTasks"
+          :categories="categories"
+          :select-mode="selectMode"
+          :selected-ids="selectedIds"
+          :global-offsets="settings?.reminder?.offsets ?? [10]"
+          @toggle="onToggle"
+          @remove="onRemove"
+          @open="onOpenTask"
+          @toggle-select="toggleSelect"
+        />
+        <CalendarView
+          v-else-if="viewMode === 'calendar'"
+          :tasks="visibleTasks"
+          :categories="categories"
+          @open="onOpenTask"
+        />
+        <BoardView
+          v-else
+          :tasks="visibleTasks"
+          :categories="categories"
+          :directories="directories"
+          :group-by="boardGroupBy"
+          @open="onOpenTask"
+          @move="onBoardMove"
+        />
+      </main>
+    </div>
+
+    <!-- 任务详情抽屉 -->
+    <TaskDrawer
+      v-if="openTask"
+      :task="openTask"
+      :directories="directories"
+      :categories="categories"
+      :all-tasks="tasks"
+      @open-task="onOpenLinkedTask"
+      @save="onDrawerSave"
+      @remove="onDrawerRemove"
+      @template-saved="reload"
+      @close="openTaskId = null"
+    />
+
+    <!-- 分类管理 -->
+    <CategoryManager
+      v-if="showCategories"
+      :categories="categories"
+      @changed="reload"
+      @close="showCategories = false"
+    />
+
+    <!-- 回收站 -->
+    <TrashDialog
+      v-if="showTrash"
+      :categories="categories"
+      @changed="reload"
+      @close="showTrash = false"
+    />
+
+    <!-- 子任务总览 -->
+    <SubtaskListDialog
+      v-if="showSubtasks"
+      :tasks="tasks"
+      @open="(id) => { openTaskId = id; showSubtasks = false }"
+      @close="showSubtasks = false"
+    />
+
+    <!-- 模板 -->
+    <TemplateManager
+      v-if="showTemplates"
+      :categories="categories"
+      @use="onUseTemplate"
+      @changed="reload"
+      @close="showTemplates = false"
+    />
+
+    <!-- 设置弹窗 -->
+    <div v-if="showSettings" class="modal-mask" @click.self="closeSettings">
+      <div v-if="draft" class="modal">
+        <h3>设置</h3>
+
+        <section>
+          <h4>WebDAV 云端</h4>
+          <label>服务地址
+            <input v-model="draft.webdav.url" placeholder="https://dav.example.com/remote.php/dav/files/user/" />
+          </label>
+          <label>用户名
+            <input v-model="draft.webdav.username" />
+          </label>
+          <label>密码 / 应用密码
+            <input v-model="draft.webdav.password" type="password" />
+          </label>
+          <label>数据目录
+            <input v-model="draft.webdav.dir" placeholder="task-app" />
+          </label>
+          <label class="check">
+            <input v-model="draft.webdav.insecure" type="checkbox" />
+            <span>跳过证书校验（局域网自签名 https 时勾选）</span>
+          </label>
+          <div class="row">
+            <button @click="testConnection">测试连接</button>
+            <span class="test-result">{{ testResult }}</span>
+          </div>
+        </section>
+
+        <section>
+          <h4>同步</h4>
+          <label>模式
+            <select v-model="draft.sync.mode">
+              <option value="auto">自动（后台轮询）</option>
+              <option value="manual">仅手动</option>
+            </select>
+          </label>
+          <label>轮询间隔（秒）
+            <input v-model.number="draft.sync.poll_interval_sec" type="number" min="10" />
+          </label>
+          <label>冲突处理
+            <select v-model="draft.sync.conflict">
+              <option value="lastWrite">最后写入优先（LWW）</option>
+              <option value="ask">提示我手动处理</option>
+            </select>
+          </label>
+          <div class="row">
+            <button @click="doResync">重新全量上传</button>
+            <span class="test-result">{{ resyncMsg }}</span>
+          </div>
+        </section>
+
+        <section>
+          <h4>全局快捷键</h4>
+          <div class="row">
+            <input
+              v-model="shortcutDraft"
+              class="shortcut-input"
+              :class="{ recording }"
+              :readonly="recording"
+              :placeholder="recording ? '请按下组合键…' : '如 CmdOrCtrl+Shift+N'"
+            />
+            <button :class="{ on: recording }" @click="recording ? stopRecord() : startRecord()">
+              {{ recording ? '录制中…' : '录制' }}
+            </button>
+            <button @click="clearShortcut">清除</button>
+            <button class="primary" @click="applyShortcut">应用</button>
+          </div>
+          <div class="test-result">{{ shortcutMsg }}</div>
+          <div class="field-hint">点「录制」后按下组合键（需含 Ctrl/Alt/Shift 之一），自动生成；留空关闭。可从任意位置唤出窗口并聚焦输入框。</div>
+        </section>
+
+        <section>
+          <h4>外观</h4>
+          <label>主题
+            <select :value="draft.theme" @change="onThemeChange(($event.target as HTMLSelectElement).value)">
+              <option value="system">跟随系统</option>
+              <option value="light">浅色</option>
+              <option value="dark">深色</option>
+            </select>
+          </label>
+        </section>
+
+        <section>
+          <h4>提醒规则</h4>
+          <label class="check">
+            <input v-model="draft.reminder.default_enabled" type="checkbox" />
+            <span>新任务默认开启提醒</span>
+          </label>
+
+          <div class="field-block">
+            <span class="field-label">提前提醒档位（任务未单独设置时生效）</span>
+            <div class="offsets">
+              <label v-for="m in OFFSET_PRESETS" :key="m" class="offset-item">
+                <input type="checkbox" :checked="hasOffset(m)" @change="toggleOffset(m)" />
+                <span>{{ offsetLabel(m) }}</span>
+              </label>
+            </div>
+            <span class="field-hint">
+              当前：{{ draft.reminder.offsets.length ? draft.reminder.offsets.map(offsetLabel).join('、') : '未设置（不会预警，仅到期提醒）' }}
+            </span>
+          </div>
+
+          <label class="check">
+            <input v-model="draft.reminder.dnd_enabled" type="checkbox" />
+            <span>开启免打扰时段（此时段内不弹通知）</span>
+          </label>
+          <div class="row">
+            <label class="dnd-time">开始
+              <input v-model="draft.reminder.dnd_start" type="time" :disabled="!draft.reminder.dnd_enabled" />
+            </label>
+            <label class="dnd-time">结束
+              <input v-model="draft.reminder.dnd_end" type="time" :disabled="!draft.reminder.dnd_enabled" />
+            </label>
+            <span class="field-hint">支持跨午夜（如 22:00 – 08:00）</span>
+          </div>
+        </section>
+
+        <div class="modal-actions">
+          <button @click="closeSettings">取消</button>
+          <button class="primary" @click="saveSettings">保存</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.app {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+}
+
+.brand {
+  font-weight: 700;
+  font-size: 15px;
+}
+
+.stats,
+.sync-msg {
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.spacer {
+  flex: 1;
+}
+
+.body {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+
+.content {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  overflow-y: auto;
+}
+
+.list-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  font-weight: 600;
+}
+
+.hint {
+  font-size: 12px;
+  color: var(--text-dim);
+  font-weight: 400;
+}
+
+/* 工具栏 */
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.scope {
+  font-weight: 600;
+  margin-right: 4px;
+}
+
+.segmented {
+  display: flex;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.segmented button {
+  border: none;
+  border-radius: 0;
+  padding: 5px 12px;
+  font-size: 12px;
+  background: var(--panel);
+}
+
+.segmented button.on {
+  background: var(--accent);
+  color: #fff;
+}
+
+.segmented button.on:hover {
+  color: #fff;
+}
+
+.toolbar .kw {
+  width: 180px;
+  padding: 5px 9px;
+  font-size: 12px;
+}
+
+.toolbar select {
+  padding: 5px 8px;
+  font-size: 12px;
+}
+
+.group-select {
+  min-width: 92px;
+}
+
+.clear {
+  padding: 4px 9px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.batch-toggle.on {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+/* 批量操作栏 */
+.batchbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border: 1px solid var(--accent);
+  border-radius: 10px;
+  background: var(--accent-soft);
+}
+
+.sel-count {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.batchbar .link {
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  padding: 2px 6px;
+  font-size: 12px;
+}
+
+.batchbar .link:hover {
+  text-decoration: underline;
+  background: transparent;
+}
+
+.batchbar .divider {
+  width: 1px;
+  height: 16px;
+  background: var(--border);
+}
+
+.batchbar button {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.batchbar select,
+.batchbar input[type='date'] {
+  padding: 4px 8px;
+  font-size: 12px;
+  height: 30px;
+}
+
+.batchbar button.danger {
+  color: var(--danger);
+}
+
+.batchbar button.danger:hover {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+/* 日历视图需要撑满高度 */
+.content {
+  min-height: 0;
+}
+
+.loading {
+  color: var(--text-dim);
+  text-align: center;
+  padding: 30px;
+}
+
+.filter-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 24px;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  color: var(--text-dim);
+  font-size: 13px;
+}
+
+.filter-empty .link {
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-size: 13px;
+  padding: 2px 6px;
+}
+
+.filter-empty .link:hover {
+  text-decoration: underline;
+  background: transparent;
+}
+
+/* 弹窗 */
+.modal-mask {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.4);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 50;
+}
+
+.modal {
+  width: 460px;
+  max-height: 86vh;
+  overflow-y: auto;
+  background: var(--panel);
+  border-radius: 14px;
+  padding: 20px 22px;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
+}
+
+.modal h3 {
+  margin: 0 0 12px;
+}
+
+.modal h4 {
+  margin: 16px 0 8px;
+  font-size: 13px;
+  color: var(--text-dim);
+}
+
+.modal label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-dim);
+  margin-bottom: 10px;
+}
+
+.modal input,
+.modal select {
+  padding: 7px 10px;
+  font-size: 13px;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.check {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.check input {
+  width: auto;
+}
+
+/* 提醒规则 */
+.field-block {
+  margin: 10px 0;
+}
+
+.field-label {
+  font-size: 12px;
+  color: var(--text-dim);
+  display: block;
+  margin-bottom: 6px;
+}
+
+.field-hint {
+  font-size: 11px;
+  color: var(--text-dim);
+  opacity: 0.9;
+}
+
+.offsets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.offset-item {
+  flex-direction: row !important;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 12px;
+  color: var(--text) !important;
+  cursor: pointer;
+}
+
+.offset-item:hover {
+  border-color: var(--accent);
+}
+
+.shortcut-input {
+  flex: 1;
+  font-family: ui-monospace, Consolas, monospace;
+}
+
+.shortcut-input.recording {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.row button.on {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.dnd-time {
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 0 !important;
+}
+
+.test-result {
+  font-size: 12px;
+  color: var(--text-dim);
+  white-space: pre-line;
+  line-height: 1.6;
+}
+
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 20px;
+}
+</style>
