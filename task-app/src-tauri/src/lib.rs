@@ -3,6 +3,7 @@ mod db;
 mod models;
 mod notify;
 mod parse;
+mod secure_store;
 mod sync;
 mod webdav;
 
@@ -45,6 +46,10 @@ pub fn run() {
 
             let store = Store::open(&db_path)
                 .map_err(|e| format!("初始化数据库失败: {e}"))?;
+            // 迁移旧版明文密码到系统凭据管理器（失败不阻断启动）
+            if let Err(e) = secure_store::migrate_legacy_password(&store) {
+                eprintln!("[warn] 密码迁移失败：{e}");
+            }
             // 首次运行预置分类
             store.seed_defaults().ok();
             let store = Arc::new(Mutex::new(store));

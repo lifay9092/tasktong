@@ -307,8 +307,9 @@ impl Store {
                 Ok(false)
             }
             EntityType::Setting => {
-                // 设置暂按最后写入直接保存
-                if let Ok(s) = serde_json::from_value::<AppSettings>(payload.clone()) {
+                // 设置暂按最后写入直接保存；密码只存系统凭据，快照不含密码
+                if let Ok(mut s) = serde_json::from_value::<AppSettings>(payload.clone()) {
+                    s.webdav.password.clear();
                     let text = serde_json::to_string(&s).map_err(|e| e.to_string())?;
                     let existed = conn
                         .query_row("SELECT 1 FROM kv WHERE key='app_settings'", [], |_| Ok(()))
@@ -698,14 +699,27 @@ impl Store {
     }
 
     pub fn get_settings(&self) -> Result<AppSettings, String> {
-        match self.get_kv("app_settings")? {
-            Some(s) => serde_json::from_str(&s).map_err(|e| e.to_string()),
-            None => Ok(AppSettings::default()),
+        let mut settings = match self.get_kv("app_settings")? {
+            Some(s) => serde_json::from_str(&s).map_err(|e| e.to_string())?,
+            None => AppSettings::default(),
+        };
+        // 密码从系统凭据注入内存（落库时始终为空串）。
+        // 凭据服务不可用时降级为空串，保证其余设置仍可读（同步会明确报密码缺失）。
+        if settings.webdav.password.is_empty() {
+            match crate::secure_store::get_password() {
+                Ok(p) => settings.webdav.password = p,
+                Err(e) => eprintln!("[warn] 读取系统凭据失败：{e}"),
+            }
         }
+        Ok(settings)
     }
 
+    /// 保存设置：密码写入系统凭据管理器，数据库只保存空串。
     pub fn set_settings(&self, settings: &AppSettings) -> Result<(), String> {
-        let s = serde_json::to_string(settings).map_err(|e| e.to_string())?;
+        crate::secure_store::set_password(&settings.webdav.password)?;
+        let mut safe = settings.clone();
+        safe.webdav.password.clear();
+        let s = serde_json::to_string(&safe).map_err(|e| e.to_string())?;
         self.set_kv("app_settings", &s)
     }
 
@@ -1038,6 +1052,23 @@ mod tests {
         let changes = store.changes_since(0).unwrap();
         assert!(changes.iter().any(|c| matches!(c.entity_type, EntityType::Template)
             && matches!(c.op, crate::models::ChangeOp::Delete)));
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// 密码只存系统凭据，绝不能出现在 SQLite 的 app_settings 中
+    #[test]
+    fn saved_settings_never_store_password_plaintext() {
+        let (store, path) = temp_store("securepwd");
+        let mut settings = AppSettings::default();
+        settings.webdav.password = "super-secret-token".into();
+        // keyring 服务不可用时 set_settings 会返回错误；此时跳过断言避免环境依赖
+        if store.set_settings(&settings).is_ok() {
+            let raw = store.get_kv("app_settings").unwrap().unwrap();
+            assert!(!raw.contains("super-secret-token"), "密码明文写入了数据库");
+            let parsed: AppSettings = serde_json::from_str(&raw).unwrap();
+            assert!(parsed.webdav.password.is_empty());
+        }
         drop(store);
         let _ = std::fs::remove_file(path);
     }

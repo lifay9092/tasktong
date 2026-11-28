@@ -878,6 +878,9 @@ function toggleOffset(m: number) {
           <label>密码 / 应用密码
             <input v-model="draft.webdav.password" type="password" />
           </label>
+          <div class="field-hint secure-hint">
+            🔐 密码加密保存在系统凭据管理器（Windows 凭据管理器 / macOS 钥匙串），不写入本地数据库或云端快照。留空保存即清除已存密码。
+          </div>
           <label>数据目录
             <input v-model="draft.webdav.dir" placeholder="task-app" />
           </label>
@@ -1123,6 +1126,11 @@ function toggleOffset(m: number) {
   background: var(--danger);
   border-color: var(--danger);
   color: #fff;
+}
+
+.secure-hint {
+  margin: -4px 0 12px;
+  line-height: 1.5;
 }
 
 /* 批量操作栏 */
