@@ -351,6 +351,32 @@ async function onCalendarMove(payload: { task: Task; date: string | null }) {
   })
 }
 
+/** 列表拖拽排序：把可见任务的新顺序填回全量列表的原槽位，其余任务保持相对位置 */
+async function onReorder(visibleIds: string[]) {
+  const byId = new Map(tasks.value.map((t) => [t.id, t]))
+  const ordered = visibleIds.map((id) => byId.get(id)).filter((t): t is Task => !!t)
+  const visibleSet = new Set(visibleIds)
+  const slots: number[] = []
+  tasks.value.forEach((t, i) => {
+    if (visibleSet.has(t.id)) slots.push(i)
+  })
+  const next = [...tasks.value]
+  slots.forEach((slot, i) => {
+    if (ordered[i]) next[slot] = ordered[i]
+  })
+  await guard('保存排序', async () => {
+    // 只提交 sort_order 真正变化的任务，减少写入与同步量
+    const writes = next
+      .map((t, i) => ({ t, i }))
+      .filter(({ t, i }) => (t.sort_order ?? 0) !== i)
+    for (const { t, i } of writes) {
+      await api.upsertTask({ ...t, sort_order: i })
+    }
+    await reload()
+    syncMsg.value = writes.length ? `顺序已保存（${writes.length} 条）` : '顺序未变化'
+  })
+}
+
 // ---------- 模板 ----------
 async function onUseTemplate(tpl: Template) {
   await guard('按模板创建任务', async () => {
@@ -794,6 +820,7 @@ function toggleOffset(m: number) {
           @remove="onRemove"
           @open="onOpenTask"
           @toggle-select="toggleSelect"
+          @reorder="onReorder"
         />
         <CalendarView
           v-else-if="viewMode === 'calendar'"

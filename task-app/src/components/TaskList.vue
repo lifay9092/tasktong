@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import type { Category, Task } from '../types'
 
 const props = defineProps<{
@@ -17,6 +17,7 @@ const emit = defineEmits<{
   (e: 'remove', task: Task): void
   (e: 'open', task: Task): void
   (e: 'toggle-select', task: Task): void
+  (e: 'reorder', ids: string[]): void
 }>()
 
 const catMap = computed(() => {
@@ -74,6 +75,45 @@ function remindText(t: Task): string | null {
   if (m || (!d && !h)) parts.push(`${m}分钟`)
   return `剩余${parts.join('')}后提醒`
 }
+
+// ---------- 拖拽排序 ----------
+const dragId = ref<string | null>(null)
+/** 拖放目标：在目标行之前('before')或之后('after')插入 */
+const dropTarget = ref<{ id: string; where: 'before' | 'after' } | null>(null)
+
+function onDragStart(t: Task, ev: DragEvent) {
+  if (props.selectMode) {
+    ev.preventDefault()
+    return
+  }
+  dragId.value = t.id
+  if (ev.dataTransfer) {
+    ev.dataTransfer.effectAllowed = 'move'
+    ev.dataTransfer.setData('text/plain', t.id)
+  }
+}
+
+function onDragOver(t: Task, ev: DragEvent) {
+  if (!dragId.value || dragId.value === t.id) return
+  ev.preventDefault()
+  if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move'
+  // 以行中线判断插入前/后
+  const rect = (ev.currentTarget as HTMLElement).getBoundingClientRect()
+  dropTarget.value = { id: t.id, where: ev.clientY < rect.top + rect.height / 2 ? 'before' : 'after' }
+}
+
+function onDrop() {
+  const from = dragId.value
+  const target = dropTarget.value
+  dragId.value = null
+  dropTarget.value = null
+  if (!from || !target || from === target.id) return
+  const ids = props.tasks.map((t) => t.id).filter((id) => id !== from)
+  const idx = ids.indexOf(target.id)
+  if (idx < 0) return
+  ids.splice(target.where === 'before' ? idx : idx + 1, 0, from)
+  emit('reorder', ids)
+}
 </script>
 
 <template>
@@ -88,10 +128,21 @@ function remindText(t: Task): string | null {
         done: isDone(t),
         selectable: selectMode,
         selected: selectMode && selectedIds?.has(t.id),
+        dragging: dragId === t.id,
+        'drop-before': dropTarget?.id === t.id && dropTarget.where === 'before',
+        'drop-after': dropTarget?.id === t.id && dropTarget.where === 'after',
       }"
-      :title="selectMode ? '点击选择' : '点击编辑任务'"
+      :title="selectMode ? '点击选择' : '点击编辑任务（拖动左侧手柄可排序）'"
+      :draggable="!selectMode"
+      @dragstart="onDragStart(t, $event)"
+      @dragend="dragId = null; dropTarget = null"
+      @dragover="onDragOver(t, $event)"
+      @dragleave="dropTarget?.id === t.id && (dropTarget = null)"
+      @drop.prevent="onDrop"
       @click="selectMode ? emit('toggle-select', t) : emit('open', t)"
     >
+      <!-- 拖动柄 -->
+      <span v-if="!selectMode" class="handle" title="拖动排序" @click.stop>⠿</span>
       <!-- 批量模式下：选择框 -->
       <input
         v-if="selectMode"
@@ -174,6 +225,47 @@ function remindText(t: Task): string | null {
 
 .item:hover {
   border-color: var(--accent);
+}
+
+.item.dragging {
+  opacity: 0.4;
+}
+
+.item.drop-before::before,
+.item.drop-after::after {
+  content: '';
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  height: 2px;
+  background: var(--accent);
+  border-radius: 2px;
+}
+
+.item.drop-before::before {
+  top: -4px;
+}
+
+.item.drop-after::after {
+  bottom: -4px;
+}
+
+.item {
+  position: relative;
+}
+
+.handle {
+  color: var(--text-dim);
+  cursor: grab;
+  font-size: 16px;
+  line-height: 1.4;
+  padding: 0 2px;
+  margin-top: 1px;
+  user-select: none;
+}
+
+.handle:active {
+  cursor: grabbing;
 }
 
 .item.selectable {
