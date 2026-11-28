@@ -144,6 +144,18 @@ export interface ApiResponse<T> {
   error: string | null
 }
 
+/** 通知中心的一条提醒记录 */
+export interface Notification {
+  id: string
+  task_id: string
+  /** Upcoming | Due */
+  kind: string
+  title: string
+  body: string
+  created_at: string
+  read: boolean
+}
+
 /** 视图模式 */
 export type ViewMode = 'list' | 'calendar' | 'board'
 /** 看板分组维度 */

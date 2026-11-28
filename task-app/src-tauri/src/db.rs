@@ -104,6 +104,17 @@ impl Store {
                 detected_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_conflict_entity ON conflicts(entity_type, entity_id);
+
+            CREATE TABLE IF NOT EXISTS notifications (
+                id         TEXT PRIMARY KEY,
+                task_id    TEXT NOT NULL,
+                kind       TEXT NOT NULL,
+                title      TEXT NOT NULL,
+                body       TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                read       INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_notify_read ON notifications(read, created_at);
             "#,
         )
         .map_err(|e| format!("建表失败: {e}"))?;
@@ -678,6 +689,96 @@ impl Store {
         Ok(())
     }
 
+    // ==================== 通知历史 ====================
+
+    /// 写入一条通知历史（去重由 notify::scan 的 sent 键保证）
+    pub fn add_notification(
+        &self,
+        task_id: &str,
+        kind: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO notifications (id, task_id, kind, title, body, created_at, read)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+            params![
+                uuid::Uuid::new_v4().to_string(),
+                task_id,
+                kind,
+                title,
+                body,
+                now_iso(),
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_notifications(&self, limit: i64) -> Result<Vec<Notification>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id, task_id, kind, title, body, created_at, read
+                      FROM notifications ORDER BY created_at DESC, rowid DESC LIMIT ?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![limit], |r| {
+                Ok(Notification {
+                    id: r.get(0)?,
+                    task_id: r.get(1)?,
+                    kind: r.get(2)?,
+                    title: r.get(3)?,
+                    body: r.get(4)?,
+                    created_at: r.get(5)?,
+                    read: r.get::<_, i32>(6)? != 0,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn unread_notification_count(&self) -> Result<i64, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT COUNT(*) FROM notifications WHERE read = 0", [], |r| r.get(0))
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn mark_notifications_read(&self, ids: &[String]) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        for id in ids {
+            conn.execute("UPDATE notifications SET read = 1 WHERE id = ?1", params![id])
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn mark_all_notifications_read(&self) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("UPDATE notifications SET read = 1 WHERE read = 0", [])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn clear_notifications(&self) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM notifications", [])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// 清理超过保留期的通知（默认 90 天）
+    pub fn prune_notifications(&self, before_iso: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM notifications WHERE created_at < ?1", params![before_iso])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     // ==================== KV（设置等） ====================
 
     pub fn get_kv(&self, key: &str) -> Result<Option<String>, String> {
@@ -1069,6 +1170,27 @@ mod tests {
             let parsed: AppSettings = serde_json::from_str(&raw).unwrap();
             assert!(parsed.webdav.password.is_empty());
         }
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// 通知历史：写入 → 未读计数 → 标记已读 → 清空
+    #[test]
+    fn notification_history_flow() {
+        let (store, path) = temp_store("notifyhist");
+        assert_eq!(store.unread_notification_count().unwrap(), 0);
+        store.add_notification("task-1", "Due", "已到期", "「任务一」已到期").unwrap();
+        store.add_notification("task-2", "Upcoming", "即将到期", "「任务二」还有 10 分钟").unwrap();
+        assert_eq!(store.unread_notification_count().unwrap(), 2);
+        let list = store.list_notifications(10).unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(!list[0].read);
+        store.mark_notifications_read(&[list[0].id.clone()]).unwrap();
+        assert_eq!(store.unread_notification_count().unwrap(), 1);
+        store.mark_all_notifications_read().unwrap();
+        assert_eq!(store.unread_notification_count().unwrap(), 0);
+        store.clear_notifications().unwrap();
+        assert!(store.list_notifications(10).unwrap().is_empty());
         drop(store);
         let _ = std::fs::remove_file(path);
     }

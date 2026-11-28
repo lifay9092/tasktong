@@ -6,6 +6,7 @@ import type {
   Category,
   ConflictRecord,
   Directory,
+  Notification,
   ParsedTask,
   SyncResult,
   Task,
@@ -65,3 +66,10 @@ export const testWebdav = (cfg: WebdavConfig) => invoke<string>('test_webdav', {
 export const listConflicts = () => call<ConflictRecord[]>('list_conflicts')
 export const resolveConflict = (id: string, resolution: 'local' | 'remote' | 'merged', task?: Task) =>
   call<null>('resolve_conflict', { id, resolution, task: task ?? null })
+
+// ---- 通知中心 ----
+export const listNotifications = (limit = 100) => call<Notification[]>('list_notifications', { limit })
+export const unreadNotificationCount = () => call<number>('unread_notification_count')
+export const markNotificationsRead = (ids: string[]) => call<null>('mark_notifications_read', { ids })
+export const markAllNotificationsRead = () => call<null>('mark_all_notifications_read')
+export const clearNotifications = () => call<null>('clear_notifications')

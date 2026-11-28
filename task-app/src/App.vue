@@ -11,6 +11,7 @@ import TrashDialog from './components/TrashDialog.vue'
 import TemplateManager from './components/TemplateManager.vue'
 import SubtaskListDialog from './components/SubtaskListDialog.vue'
 import ConflictDialog from './components/ConflictDialog.vue'
+import NotificationCenter from './components/NotificationCenter.vue'
 import { listen } from '@tauri-apps/api/event'
 import * as api from './api'
 import { confirmAction, promptText } from './dialog'
@@ -63,6 +64,9 @@ const showSubtasks = ref(false)
 // 同步冲突
 const conflicts = ref<ConflictRecord[]>([])
 const showConflicts = ref(false)
+// 通知中心
+const unreadNotices = ref(0)
+const showNotices = ref(false)
 
 const quickAdd = ref<InstanceType<typeof QuickAdd>>()
 
@@ -161,6 +165,7 @@ async function reload() {
     templates.value = tpl
     // 顺带刷新冲突列表（本地查询，开销小）
     conflicts.value = await api.listConflicts()
+    unreadNotices.value = await api.unreadNotificationCount()
   } catch (e) {
     console.error(e)
     syncMsg.value = String(e)
@@ -324,7 +329,7 @@ function onOpenTask(task: Task) {
   openTaskId.value = task.id
 }
 
-/** 从子任务跳转到关联任务 */
+/** 从子任务 / 通知中心跳转到关联任务 */
 function onOpenLinkedTask(id: string) {
   openTaskId.value = id
 }
@@ -661,6 +666,9 @@ function toggleOffset(m: number) {
       <button v-if="conflicts.length" class="conflict-btn" :class="{ on: showConflicts }" @click="showConflicts = true">
         冲突 {{ conflicts.length }}
       </button>
+      <button class="notice-btn" :class="{ on: showNotices }" @click="showNotices = true">
+        通知<span v-if="unreadNotices" class="badge">{{ unreadNotices > 99 ? '99+' : unreadNotices }}</span>
+      </button>
       <button @click="showCategories = true">分类</button>
       <button @click="showTemplates = true">模板</button>
       <button @click="showSubtasks = true">子任务</button>
@@ -860,6 +868,15 @@ function toggleOffset(m: number) {
       :directories="directories"
       @changed="reload"
       @close="showConflicts = false"
+    />
+
+    <!-- 通知中心 -->
+    <NotificationCenter
+      v-if="showNotices"
+      :tasks="tasks"
+      @open-task="onOpenLinkedTask"
+      @changed="reload"
+      @close="showNotices = false"
     />
 
     <!-- 设置弹窗 -->
@@ -1126,6 +1143,25 @@ function toggleOffset(m: number) {
   background: var(--danger);
   border-color: var(--danger);
   color: #fff;
+}
+
+.notice-btn {
+  position: relative;
+}
+
+.notice-btn .badge {
+  position: absolute;
+  top: -6px;
+  right: -7px;
+  min-width: 16px;
+  height: 16px;
+  line-height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--danger);
+  color: #fff;
+  font-size: 10px;
+  text-align: center;
 }
 
 .secure-hint {

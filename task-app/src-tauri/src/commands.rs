@@ -377,3 +377,50 @@ pub fn resolve_conflict(
         Err(e) => Ok(ApiResponse::err(e)),
     }
 }
+
+// ==================== 通知中心 ====================
+
+#[tauri::command]
+pub fn list_notifications(state: State<'_, AppState>, limit: Option<i64>) -> R<Vec<Notification>> {
+    let store = state.store.lock().unwrap();
+    match store.list_notifications(limit.unwrap_or(100)) {
+        Ok(v) => ok(v),
+        Err(e) => Ok(ApiResponse::err(e)),
+    }
+}
+
+#[tauri::command]
+pub fn unread_notification_count(state: State<'_, AppState>) -> R<i64> {
+    let store = state.store.lock().unwrap();
+    match store.unread_notification_count() {
+        Ok(v) => ok(v),
+        Err(e) => Ok(ApiResponse::err(e)),
+    }
+}
+
+#[tauri::command]
+pub fn mark_notifications_read(state: State<'_, AppState>, ids: Vec<String>) -> R<()> {
+    let store = state.store.lock().unwrap();
+    match store.mark_notifications_read(&ids) {
+        Ok(()) => ok(()),
+        Err(e) => Ok(ApiResponse::err(e)),
+    }
+}
+
+#[tauri::command]
+pub fn mark_all_notifications_read(state: State<'_, AppState>) -> R<()> {
+    let store = state.store.lock().unwrap();
+    match store.mark_all_notifications_read() {
+        Ok(()) => ok(()),
+        Err(e) => Ok(ApiResponse::err(e)),
+    }
+}
+
+#[tauri::command]
+pub fn clear_notifications(state: State<'_, AppState>) -> R<()> {
+    let store = state.store.lock().unwrap();
+    match store.clear_notifications() {
+        Ok(()) => ok(()),
+        Err(e) => Ok(ApiResponse::err(e)),
+    }
+}

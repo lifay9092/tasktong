@@ -111,6 +111,11 @@ pub fn run() {
             commands::test_webdav,
             commands::list_conflicts,
             commands::resolve_conflict,
+            commands::list_notifications,
+            commands::unread_notification_count,
+            commands::mark_notifications_read,
+            commands::mark_all_notifications_read,
+            commands::clear_notifications,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -223,12 +223,22 @@ pub fn spawn(app: AppHandle, store: Arc<Mutex<Store>>) {
                     NotifyKind::Upcoming => format!("「{}」{}", name, offset_text(off)),
                     NotifyKind::Due => format!("「{}」已到期，记得处理", name),
                 };
+                let title = format!("☁️ 云任务 · {}", kind.label());
                 let _ = app
                     .notification()
                     .builder()
-                    .title(format!("☁️ 云任务 · {}", kind.label()))
-                    .body(body)
+                    .title(&title)
+                    .body(&body)
                     .show();
+                // 写入通知中心历史（未读）
+                {
+                    let s = store.lock().unwrap();
+                    let _ = s.add_notification(&task_id, &format!("{kind:?}"), &title, &body);
+                    // 顺手清理 90 天前的历史，避免无限增长
+                    let cutoff = (chrono::Local::now() - chrono::Duration::days(90))
+                        .format("%Y-%m-%dT%H:%M:%S%.3f%:z").to_string();
+                    let _ = s.prune_notifications(&cutoff);
+                }
                 // 让前端有机会刷新（例如把过期任务标红）
                 let _ = app.emit_to(
                     "main",

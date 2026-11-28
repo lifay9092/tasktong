@@ -361,6 +361,20 @@ pub struct ConflictRecord {
     pub detected_at: String,
 }
 
+// ============ 通知记录 ============
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Notification {
+    pub id: String,
+    pub task_id: String,
+    /// upcoming | due
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    pub created_at: String,
+    pub read: bool,
+}
+
 // ============ 同步结果 ============
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
