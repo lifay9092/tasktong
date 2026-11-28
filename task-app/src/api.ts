@@ -4,6 +4,7 @@ import type {
   ApiResponse,
   AppSettings,
   Category,
+  ConflictRecord,
   Directory,
   ParsedTask,
   SyncResult,
@@ -59,3 +60,8 @@ export const resumeShortcut = () => call<null>('resume_shortcut')
 export const syncNow = () => invoke<SyncResult>('sync_now')
 export const resyncAll = () => invoke<SyncResult>('resync_all')
 export const testWebdav = (cfg: WebdavConfig) => invoke<string>('test_webdav', { cfg })
+
+// ---- 冲突 ----
+export const listConflicts = () => call<ConflictRecord[]>('list_conflicts')
+export const resolveConflict = (id: string, resolution: 'local' | 'remote' | 'merged', task?: Task) =>
+  call<null>('resolve_conflict', { id, resolution, task: task ?? null })

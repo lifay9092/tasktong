@@ -9,6 +9,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'open', task: Task): void
+  (e: 'move-date', payload: { task: Task; date: string | null }): void
 }>()
 
 const today = new Date()
@@ -89,6 +90,31 @@ function catColor(t: Task): string {
   const c = t.category_id ? catMap.value.get(t.category_id) : null
   return c?.color || '#8b93a3'
 }
+
+// ---------- 拖拽改期 ----------
+const dragTask = ref<Task | null>(null)
+/** 悬停目标：日期串 或 '__unsched__'（未排期区） */
+const dragOver = ref<string | null>(null)
+
+function onDragStart(t: Task, ev: DragEvent) {
+  dragTask.value = t
+  ev.dataTransfer?.setData('text/plain', t.id)
+  if (ev.dataTransfer) ev.dataTransfer.effectAllowed = 'move'
+}
+
+function onDragEnd() {
+  dragTask.value = null
+  dragOver.value = null
+}
+
+function dropToDate(date: string | null) {
+  const t = dragTask.value
+  dragTask.value = null
+  dragOver.value = null
+  if (!t) return
+  if (t.due_date === date) return
+  emit('move-date', { task: t, date })
+}
 </script>
 
 <template>
@@ -111,7 +137,10 @@ function catColor(t: Task): string {
         v-for="cell in cells"
         :key="cell.date"
         class="cell"
-        :class="{ dim: !cell.inMonth, today: cell.isToday }"
+        :class="{ dim: !cell.inMonth, today: cell.isToday, over: dragOver === cell.date }"
+        @dragover.prevent="dragOver = cell.date"
+        @dragleave="dragOver === cell.date && (dragOver = null)"
+        @drop.prevent="dropToDate(cell.date)"
       >
         <div class="day-num">{{ cell.day }}</div>
         <div class="chips">
@@ -119,9 +148,12 @@ function catColor(t: Task): string {
             v-for="t in (byDate.get(cell.date) ?? []).slice(0, 3)"
             :key="t.id"
             class="chip"
-            :class="{ done: t.status === 'done', overdue: isOverdue(t) }"
+            :class="{ done: t.status === 'done', overdue: isOverdue(t), dragging: dragTask?.id === t.id }"
             :style="{ borderLeftColor: catColor(t) }"
             :title="t.name"
+            draggable="true"
+            @dragstart="onDragStart(t, $event)"
+            @dragend="onDragEnd"
             @click="emit('open', t)"
           >
             <span class="chip-name">{{ t.name }}</span>
@@ -134,13 +166,24 @@ function catColor(t: Task): string {
       </div>
     </div>
 
-    <div v-if="unscheduled.length" class="unscheduled">
-      <span class="unscheduled-title">未排期任务</span>
+    <div
+      v-if="unscheduled.length || dragTask"
+      class="unscheduled"
+      :class="{ over: dragOver === '__unsched__' }"
+      @dragover.prevent="dragOver = '__unsched__'"
+      @dragleave="dragOver === '__unsched__' && (dragOver = null)"
+      @drop.prevent="dropToDate(null)"
+    >
+      <span class="unscheduled-title">未排期任务（拖到此处取消排期）</span>
       <span
         v-for="t in unscheduled"
         :key="t.id"
         class="chip"
+        :class="{ dragging: dragTask?.id === t.id }"
         :style="{ borderLeftColor: catColor(t) }"
+        draggable="true"
+        @dragstart="onDragStart(t, $event)"
+        @dragend="onDragEnd"
         @click="emit('open', t)"
       >{{ t.name }}</span>
     </div>
@@ -226,6 +269,15 @@ function catColor(t: Task): string {
   box-shadow: inset 0 0 0 1px var(--accent);
 }
 
+.cell.over {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.chip.dragging {
+  opacity: 0.4;
+}
+
 .day-num {
   font-size: 11px;
   color: var(--text-dim);
@@ -305,5 +357,11 @@ function catColor(t: Task): string {
 .unscheduled .chip {
   font-size: 12px;
   padding: 2px 8px;
+}
+
+.unscheduled.over {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  border-radius: 8px;
 }
 </style>

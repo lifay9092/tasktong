@@ -104,6 +104,8 @@ pub fn run() {
             commands::sync_now,
             commands::resync_all,
             commands::test_webdav,
+            commands::list_conflicts,
+            commands::resolve_conflict,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

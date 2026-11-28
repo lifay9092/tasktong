@@ -345,6 +345,22 @@ pub struct ChangeLog {
     pub timestamp: String,
 }
 
+// ============ 冲突记录 ============
+
+/// LWW 覆盖本地数据时留存的冲突副本，供用户手动合并/选择。
+/// 远端版本在 LWW 下已生效，`local` 是被覆盖前的本地版本。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConflictRecord {
+    pub id: String,
+    pub entity_type: EntityType,
+    pub entity_id: String,
+    /// 被覆盖前的本地版本（完整实体 JSON）
+    pub local: serde_json::Value,
+    /// 云端版本（当前已生效）
+    pub remote: serde_json::Value,
+    pub detected_at: String,
+}
+
 // ============ 同步结果 ============
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

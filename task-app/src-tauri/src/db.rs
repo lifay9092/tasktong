@@ -94,6 +94,16 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS idx_changelog_ts ON change_logs(timestamp);
             CREATE UNIQUE INDEX IF NOT EXISTS idx_changelog_id ON change_logs(id);
+
+            CREATE TABLE IF NOT EXISTS conflicts (
+                id          TEXT PRIMARY KEY,
+                entity_type TEXT NOT NULL,
+                entity_id   TEXT NOT NULL,
+                local       TEXT NOT NULL,
+                remote      TEXT NOT NULL,
+                detected_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_conflict_entity ON conflicts(entity_type, entity_id);
             "#,
         )
         .map_err(|e| format!("建表失败: {e}"))?;
@@ -208,8 +218,18 @@ impl Store {
         match entity_type {
             EntityType::Task => {
                 let Ok(task) = serde_json::from_value::<Task>(payload.clone()) else { return Ok(false) };
-                let existed_before = entity_exists(conn, "tasks", &task.id)?;
+                let local_data: Option<String> = conn
+                    .query_row("SELECT data FROM tasks WHERE id = ?1", params![task.id], |r| r.get(0))
+                    .optional()
+                    .map_err(|e| e.to_string())?;
                 if should_overwrite(conn, "tasks", &task.id, &task.updated_at)? {
+                    // 真冲突 = 本地有未推送的修改且被云端覆盖（否则只是普通的远端更新）
+                    let is_conflict = local_data.is_some() && has_unpushed_local_change(conn, &task.id);
+                    if is_conflict {
+                        if let Some(local_json) = &local_data {
+                            save_conflict_record(conn, &task.id, local_json, &payload);
+                        }
+                    }
                     let data = serde_json::to_string(&task).map_err(|e| e.to_string())?;
                     let status = serde_json::to_value(&task.status).unwrap();
                     let deleted = matches!(op, ChangeOp::Delete) || task.deleted;
@@ -228,7 +248,7 @@ impl Store {
                         ],
                     )
                     .map_err(|e| e.to_string())?;
-                    return Ok(existed_before);
+                    return Ok(is_conflict);
                 }
                 Ok(false)
             }
@@ -599,6 +619,64 @@ impl Store {
         Ok(n)
     }
 
+    // ==================== 冲突 ====================
+
+    /// 未解决的冲突记录（LWW 已按时间戳自动生效，被覆盖的本地副本留存于此）
+    pub fn list_conflicts(&self) -> Result<Vec<ConflictRecord>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id, entity_id, local, remote, detected_at FROM conflicts ORDER BY detected_at DESC")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ConflictRecord {
+                id: r.get(0)?,
+                entity_type: EntityType::Task, // 当前仅记录任务冲突
+                entity_id: r.get(1)?,
+                local: serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or(serde_json::Value::Null),
+                remote: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or(serde_json::Value::Null),
+                detected_at: r.get(4)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    /// 解决冲突：
+    /// - `local`  → 以留存的本地副本覆盖当前数据（重新入库并同步到云端）
+    /// - `remote` → 云端版本已生效，直接移除记录
+    /// - `merged` → 以用户合并后的任务入库
+    pub fn resolve_conflict(&self, id: &str, resolution: &str, merged: Option<Task>) -> Result<(), String> {
+        let local: Option<String> = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row("SELECT local FROM conflicts WHERE id = ?1", params![id], |r| r.get(0))
+                .optional()
+                .map_err(|e| e.to_string())?
+        };
+        let Some(local) = local else {
+            return Err("冲突记录不存在或已解决".into());
+        };
+        match resolution {
+            "local" => {
+                let task: Task = serde_json::from_str(&local).map_err(|e| format!("本地副本解析失败：{e}"))?;
+                self.upsert_task(task)?;
+            }
+            "merged" => {
+                let task = merged.ok_or("缺少合并后的任务数据")?;
+                self.upsert_task(task)?;
+            }
+            "remote" => {}
+            other => return Err(format!("未知的冲突解决方式：{other}")),
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM conflicts WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     // ==================== KV（设置等） ====================
 
     pub fn get_kv(&self, key: &str) -> Result<Option<String>, String> {
@@ -721,6 +799,70 @@ fn should_overwrite(conn: &Connection, table: &str, id: &str, remote_updated: &s
         None => Ok(true),
         Some(local_ts) => Ok(remote_updated >= local_ts.as_str()),
     }
+}
+
+/// 该实体是否有尚未推送到云端的本地修改（本地改了、云端也改了 → 真冲突）
+fn has_unpushed_local_change(conn: &Connection, entity_id: &str) -> bool {
+    let last_pushed: i64 = conn
+        .query_row("SELECT value FROM kv WHERE key = 'last_pushed_seq'", [], |r| r.get::<_, String>(0))
+        .optional()
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let n: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM change_logs
+             WHERE entity_type = 'task' AND entity_id = ?1 AND origin = 'local' AND seq > ?2",
+            params![entity_id, last_pushed],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+    n > 0
+}
+
+/// 留存冲突副本：同一实体已有未解决冲突时，保留最早的本地副本、更新远端副本
+fn save_conflict_record(conn: &Connection, entity_id: &str, local_json: &str, remote_payload: &serde_json::Value) {
+    let detected_at = now_iso();
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT id FROM conflicts WHERE entity_type = 'task' AND entity_id = ?1",
+            params![entity_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    if let Some(id) = existing {
+        let _ = conn.execute(
+            "UPDATE conflicts SET remote = ?1, detected_at = ?2 WHERE id = ?3",
+            params![remote_payload.to_string(), detected_at, id],
+        );
+        return;
+    }
+    let local: serde_json::Value =
+        serde_json::from_str(local_json).unwrap_or(serde_json::Value::Null);
+    let rec = ConflictRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        entity_type: EntityType::Task,
+        entity_id: entity_id.to_string(),
+        local,
+        remote: remote_payload.clone(),
+        detected_at,
+    };
+    let _ = conn.execute(
+        "INSERT INTO conflicts (id, entity_type, entity_id, local, remote, detected_at)
+         VALUES (?1, 'task', ?2, ?3, ?4, ?5)",
+        params![
+            rec.id,
+            rec.entity_id,
+            serde_json::to_string(&rec.local).unwrap_or_default(),
+            serde_json::to_string(&rec.remote).unwrap_or_default(),
+            rec.detected_at,
+        ],
+    );
 }
 
 /// 该实体 id 在本地是否已存在

@@ -351,3 +351,29 @@ pub async fn resync_all(state: State<'_, AppState>) -> Result<SyncResult, String
 pub async fn test_webdav(cfg: WebdavConfig) -> Result<String, String> {
     SyncEngine::test_connection(&cfg).await
 }
+
+// ==================== 冲突 ====================
+
+#[tauri::command]
+pub fn list_conflicts(state: State<'_, AppState>) -> R<Vec<ConflictRecord>> {
+    let store = state.store.lock().unwrap();
+    match store.list_conflicts() {
+        Ok(v) => ok(v),
+        Err(e) => Ok(ApiResponse::err(e)),
+    }
+}
+
+/// resolution: "local" | "remote" | "merged"（merged 时需传合并后的任务）
+#[tauri::command]
+pub fn resolve_conflict(
+    state: State<'_, AppState>,
+    id: String,
+    resolution: String,
+    task: Option<Task>,
+) -> R<()> {
+    let store = state.store.lock().unwrap();
+    match store.resolve_conflict(&id, &resolution, task) {
+        Ok(()) => ok(()),
+        Err(e) => Ok(ApiResponse::err(e)),
+    }
+}

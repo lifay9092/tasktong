@@ -10,11 +10,12 @@ import BoardView from './components/BoardView.vue'
 import TrashDialog from './components/TrashDialog.vue'
 import TemplateManager from './components/TemplateManager.vue'
 import SubtaskListDialog from './components/SubtaskListDialog.vue'
+import ConflictDialog from './components/ConflictDialog.vue'
 import { listen } from '@tauri-apps/api/event'
 import * as api from './api'
 import { confirmAction, promptText } from './dialog'
 import { applyTheme, cachedTheme, watchSystemTheme, type Theme } from './theme'
-import type { AppSettings, Category, Directory, GroupBy, Task, Template, ViewMode, ViewPrefs } from './types'
+import type { AppSettings, Category, ConflictRecord, Directory, GroupBy, Task, Template, ViewMode, ViewPrefs } from './types'
 
 const tasks = ref<Task[]>([])
 const directories = ref<Directory[]>([])
@@ -59,6 +60,9 @@ const showTrash = ref(false)
 const showTemplates = ref(false)
 // 子任务总览
 const showSubtasks = ref(false)
+// 同步冲突
+const conflicts = ref<ConflictRecord[]>([])
+const showConflicts = ref(false)
 
 const quickAdd = ref<InstanceType<typeof QuickAdd>>()
 
@@ -155,6 +159,8 @@ async function reload() {
     directories.value = d
     categories.value = c
     templates.value = tpl
+    // 顺带刷新冲突列表（本地查询，开销小）
+    conflicts.value = await api.listConflicts()
   } catch (e) {
     console.error(e)
     syncMsg.value = String(e)
@@ -328,6 +334,15 @@ async function onBoardMove(payload: { task: Task; field: string; value: string |
   await guard('移动任务', async () => {
     await api.upsertTask({ ...payload.task, [payload.field]: payload.value })
     await reload()
+  })
+}
+
+/** 日历拖拽：改到期日期（null = 取消排期） */
+async function onCalendarMove(payload: { task: Task; date: string | null }) {
+  await guard('日历改期', async () => {
+    await api.upsertTask({ ...payload.task, due_date: payload.date })
+    await reload()
+    syncMsg.value = payload.date ? `已将「${payload.task.name}」改期到 ${payload.date}` : `已取消「${payload.task.name}」的排期`
   })
 }
 
@@ -643,6 +658,9 @@ function toggleOffset(m: number) {
       </div>
       <div class="spacer"></div>
       <span class="sync-msg">{{ syncMsg }}</span>
+      <button v-if="conflicts.length" class="conflict-btn" :class="{ on: showConflicts }" @click="showConflicts = true">
+        冲突 {{ conflicts.length }}
+      </button>
       <button @click="showCategories = true">分类</button>
       <button @click="showTemplates = true">模板</button>
       <button @click="showSubtasks = true">子任务</button>
@@ -774,6 +792,7 @@ function toggleOffset(m: number) {
           :tasks="visibleTasks"
           :categories="categories"
           @open="onOpenTask"
+          @move-date="onCalendarMove"
         />
         <BoardView
           v-else
@@ -832,6 +851,15 @@ function toggleOffset(m: number) {
       @use="onUseTemplate"
       @changed="reload"
       @close="showTemplates = false"
+    />
+
+    <!-- 同步冲突 -->
+    <ConflictDialog
+      v-if="showConflicts"
+      :categories="categories"
+      :directories="directories"
+      @changed="reload"
+      @close="showConflicts = false"
     />
 
     <!-- 设置弹窗 -->
@@ -1081,6 +1109,19 @@ function toggleOffset(m: number) {
 .batch-toggle.on {
   background: var(--accent);
   border-color: var(--accent);
+  color: #fff;
+}
+
+/* 冲突提醒按钮 */
+.conflict-btn {
+  border-color: var(--danger);
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.conflict-btn.on {
+  background: var(--danger);
+  border-color: var(--danger);
   color: #fff;
 }
 

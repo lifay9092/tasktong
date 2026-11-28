@@ -128,6 +128,16 @@ export interface SyncResult {
   last_sync_at: string
 }
 
+/** 同步冲突：本地副本被云端 LWW 覆盖时留存，供手动合并 */
+export interface ConflictRecord {
+  id: string
+  entity_type: 'task' | 'directory' | 'category' | 'setting' | 'template'
+  entity_id: string
+  local: Task | Record<string, unknown>
+  remote: Task | Record<string, unknown>
+  detected_at: string
+}
+
 export interface ApiResponse<T> {
   success: boolean
   data: T | null
