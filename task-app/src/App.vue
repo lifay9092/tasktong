@@ -14,6 +14,9 @@ import ConflictDialog from './components/ConflictDialog.vue'
 import NotificationCenter from './components/NotificationCenter.vue'
 import StatsDialog from './components/StatsDialog.vue'
 import { listen } from '@tauri-apps/api/event'
+import { getVersion } from '@tauri-apps/api/app'
+import { check as checkUpdater, type Update } from '@tauri-apps/plugin-updater'
+import { relaunch } from '@tauri-apps/plugin-process'
 import * as api from './api'
 import { confirmAction, promptText } from './dialog'
 import { applyTheme, cachedTheme, watchSystemTheme, type Theme } from './theme'
@@ -179,6 +182,9 @@ async function reload() {
 
 onMounted(async () => {
   await reload()
+  await loadAppVersion()
+  // 静默检查更新：发现新版本仅在设置页提示，不打断使用
+  void doCheckUpdate(true)
   try {
     settings.value = await api.getSettings()
     applyViewPrefs(settings.value.view_prefs)
@@ -698,6 +704,64 @@ async function applyShortcut() {
   }
 }
 
+// ---------- 自动更新 ----------
+const appVersion = ref('')
+const updateAvailable = ref<Update | null>(null)
+const updateBusy = ref(false)
+const updateMsg = ref('')
+const downloadTotal = ref(0)
+
+async function loadAppVersion() {
+  try {
+    appVersion.value = await getVersion()
+  } catch (e) {
+    console.error(e)
+  }
+}
+
+async function doCheckUpdate(silent = false) {
+  if (updateBusy.value) return
+  updateBusy.value = true
+  if (!silent) updateMsg.value = '正在检查更新…'
+  try {
+    const update = await checkUpdater()
+    updateAvailable.value = update
+    if (update) {
+      updateMsg.value = `发现新版本 v${update.version}`
+    } else if (!silent) {
+      updateMsg.value = `已是最新版本（v${appVersion.value}）`
+    }
+  } catch (e) {
+    updateMsg.value = `检查更新失败：${e instanceof Error ? e.message : e}`
+  } finally {
+    updateBusy.value = false
+  }
+}
+
+async function doInstallUpdate() {
+  const update = updateAvailable.value
+  if (!update || updateBusy.value) return
+  updateBusy.value = true
+  updateMsg.value = '正在下载更新…'
+  try {
+    await update.downloadAndInstall((event) => {
+      if (event.event === 'Started' && event.data.contentLength) {
+        downloadTotal.value = event.data.contentLength
+      } else if (event.event === 'Progress') {
+        const pct = downloadTotal.value
+          ? Math.round((event.data.chunkLength / downloadTotal.value) * 100)
+          : 0
+        updateMsg.value = `正在下载更新… ${pct}%`
+      }
+    })
+    updateMsg.value = '更新已安装，正在重启…'
+    await relaunch()
+  } catch (e) {
+    updateMsg.value = `更新失败：${e instanceof Error ? e.message : e}`
+    updateBusy.value = false
+  }
+}
+
 /** 关闭设置弹窗：撤销未保存的主题预览 */
 function closeSettings() {
   stopRecord()
@@ -1111,6 +1175,23 @@ function toggleOffset(m: number) {
           </div>
         </section>
 
+        <section>
+          <h4>关于与更新</h4>
+          <div class="field-hint">当前版本：v{{ appVersion || '读取中…' }}</div>
+          <div v-if="updateAvailable" class="update-found">
+            发现新版本 v{{ updateAvailable.version }}<span v-if="updateAvailable.date"> · {{ updateAvailable.date }}</span>
+            <div v-if="updateAvailable.body" class="update-notes">{{ updateAvailable.body }}</div>
+          </div>
+          <div class="row">
+            <button :disabled="updateBusy" @click="doCheckUpdate(false)">检查更新</button>
+            <button v-if="updateAvailable" class="primary" :disabled="updateBusy" @click="doInstallUpdate">
+              下载并安装
+            </button>
+          </div>
+          <div class="field-hint">安装过程中应用会自动退出，完成后将自动重启。</div>
+          <div v-if="updateMsg" class="field-hint">{{ updateMsg }}</div>
+        </section>
+
         <div class="modal-actions">
           <button @click="closeSettings">取消</button>
           <button class="primary" @click="saveSettings">保存</button>
@@ -1278,6 +1359,23 @@ function toggleOffset(m: number) {
 .secure-hint {
   margin: -4px 0 12px;
   line-height: 1.5;
+}
+
+.update-found {
+  margin: 6px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 12px;
+  background: rgba(59, 130, 246, 0.08);
+}
+
+.update-notes {
+  margin-top: 4px;
+  color: var(--text-dim);
+  white-space: pre-wrap;
+  max-height: 120px;
+  overflow-y: auto;
 }
 
 /* 批量操作栏 */

@@ -1,0 +1,145 @@
+name: 发版：构建三端制品并发布 Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  # ---- 1. 桌面端：创建 Release + 上传 updater 制品 ----
+  desktop:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 校验版本号与 tag 一致
+        shell: bash
+        run: bash ./scripts/check-version.sh
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.18.2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: task-app/pnpm-lock.yaml
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: task-app/src-tauri
+
+      - name: 安装前端依赖
+        working-directory: task-app
+        run: pnpm install --frozen-lockfile
+
+      - name: 构建并发布桌面端
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: task-app
+          tagName: v__VERSION__
+          releaseName: '任务通 v__VERSION__'
+          releaseBody: '任务通自动发版：桌面端 / APP / 服务端'
+          releaseDraft: false
+          prerelease: false
+          updaterJsonPreferNsis: true
+          # 只构建 NSIS，updater 行为确定；MSI 可另行手动构建
+          args: --bundles nsis
+
+  # ---- 2. APP：签名 APK 追加到同一 Release ----
+  mobile:
+    needs: desktop
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.41.5'
+
+      - name: 恢复 Android 签名
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          cd task-app-mobile/android
+          echo "$KS_B64" | base64 -d > app/upload-keystore.jks
+          cat > key.properties <<EOF
+          storePassword=$KS_PASS
+          keyPassword=$KEY_PASS
+          keyAlias=$KEY_ALIAS
+          storeFile=app/upload-keystore.jks
+          EOF
+
+      - name: 获取依赖
+        run: flutter pub get
+        working-directory: task-app-mobile
+
+      - name: 构建签名 APK
+        run: flutter build apk --release
+        working-directory: task-app-mobile
+
+      - name: 重命名 APK 并计算 sha256
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd task-app-mobile/build/app/outputs/flutter-apk
+          mv app-release.apk "tasktong-apk-${TAG}.apk"
+          sha256sum "tasktong-apk-${TAG}.apk" > "tasktong-apk-${TAG}.apk.sha256"
+
+      - name: 上传 APK 到 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: |
+            task-app-mobile/build/app/outputs/flutter-apk/tasktong-apk-*.apk
+            task-app-mobile/build/app/outputs/flutter-apk/tasktong-apk-*.apk.sha256
+
+  # ---- 3. 服务端：打包 zip 追加到同一 Release ----
+  server:
+    needs: desktop
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: sync-server
+
+      - name: 构建
+        run: cargo build --release
+        working-directory: sync-server
+
+      - name: 打包并计算 sha256
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $zip = "sync-server-${env:TAG}-win-x86_64.zip"
+          Compress-Archive -Path sync-server/target/release/sync-server.exe -DestinationPath $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  $zip" | Out-File -FilePath "$zip.sha256" -Encoding utf8
+
+      - name: 上传服务端包到 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: |
+            sync-server-*-win-x86_64.zip
+            sync-server-*-win-x86_64.zip.sha256
