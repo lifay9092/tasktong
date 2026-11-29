@@ -193,6 +193,14 @@ function submit() {
         </select>
       </label>
       <label>
+        优先级
+        <select v-model="priority">
+          <option value="low">低</option>
+          <option value="medium">中</option>
+          <option value="high">高</option>
+        </select>
+      </label>
+      <label>
         到期日
         <input v-model="dueDate" type="date" />
       </label>
@@ -209,14 +217,6 @@ function submit() {
       <label class="full">
         描述
         <textarea v-model="description" rows="2" placeholder="补充说明（可选）"></textarea>
-      </label>
-      <label>
-        优先级
-        <select v-model="priority">
-          <option value="low">低</option>
-          <option value="medium">中</option>
-          <option value="high">高</option>
-        </select>
       </label>
     </div>
     <ParseDialog v-if="showParse" @parsed="applyParsed" @close="showParse = false" />
