@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "云任务",
+  "productName": "任务通",
   "version": "0.1.0",
   "identifier": "com.lifay.task-app",
   "build": {
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "云任务 - 多端协同待办",
+        "title": "任务通 - 多端协同待办",
         "width": 1100,
         "height": 720,
         "minWidth": 800,

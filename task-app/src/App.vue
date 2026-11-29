@@ -686,7 +686,7 @@ function toggleOffset(m: number) {
   <div class="app">
     <!-- 顶部栏 -->
     <header class="topbar">
-      <div class="brand">☁️ 云任务</div>
+      <div class="brand">☁️ 任务通</div>
       <div class="stats">
         共 {{ tasks.length }} 条 · 已完成 {{ doneCount }}
       </div>

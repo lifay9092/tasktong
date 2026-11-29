@@ -223,7 +223,7 @@ pub fn spawn(app: AppHandle, store: Arc<Mutex<Store>>) {
                     NotifyKind::Upcoming => format!("「{}」{}", name, offset_text(off)),
                     NotifyKind::Due => format!("「{}」已到期，记得处理", name),
                 };
-                let title = format!("☁️ 云任务 · {}", kind.label());
+                let title = format!("☁️ 任务通 · {}", kind.label());
                 let _ = app
                     .notification()
                     .builder()
