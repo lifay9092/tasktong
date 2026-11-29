@@ -24,6 +24,7 @@ use crate::db::Store;
 use crate::models::*;
 use crate::webdav::WebdavClient;
 
+#[derive(Clone)]
 pub struct SyncEngine {
     pub store: std::sync::Arc<Mutex<Store>>,
 }

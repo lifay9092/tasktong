@@ -12,6 +12,7 @@ import type {
   Task,
   Template,
   WebdavConfig,
+  HttpConfig,
 } from './types'
 
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -61,6 +62,11 @@ export const resumeShortcut = () => call<null>('resume_shortcut')
 export const syncNow = () => invoke<SyncResult>('sync_now')
 export const resyncAll = () => invoke<SyncResult>('resync_all')
 export const testWebdav = (cfg: WebdavConfig) => invoke<string>('test_webdav', { cfg })
+export const testHttpConnection = (cfg: HttpConfig) => invoke<string>('test_http_connection', { cfg })
+export const httpBootstrap = () => invoke<number>('http_bootstrap')
+export const httpImportLocal = () => invoke<number>('http_import_local')
+export const saveHttpToken = (token: string) => invoke<null>('save_http_token', { token })
+export const getHttpTokenExists = () => invoke<boolean>('http_token_exists')
 
 // ---- 冲突 ----
 export const listConflicts = () => call<ConflictRecord[]>('list_conflicts')

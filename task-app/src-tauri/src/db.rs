@@ -82,6 +82,13 @@ impl Store {
                 data        TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS entity_revs (
+                entity_type TEXT NOT NULL,
+                entity_id   TEXT NOT NULL,
+                rev         INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (entity_type, entity_id)
+            );
+
             CREATE TABLE IF NOT EXISTS change_logs (
                 seq         INTEGER PRIMARY KEY AUTOINCREMENT,
                 id          TEXT NOT NULL,
@@ -830,6 +837,165 @@ impl Store {
         safe.webdav.password.clear();
         let s = serde_json::to_string(&safe).map_err(|e| e.to_string())?;
         self.set_kv("app_settings", &s)
+    }
+
+    // ==================== HTTP 单权威源状态 ====================
+
+    pub fn last_pushed_seq(&self) -> Result<i64, String> {
+        Ok(self.get_kv("last_pushed_seq")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0))
+    }
+
+    pub fn get_task(&self, id: &str) -> Result<Option<Task>, String> {
+        let conn = self.conn.lock().unwrap();
+        let data: Option<String> = conn.query_row(
+            "SELECT data FROM tasks WHERE id = ?1", params![id], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+        match data {
+            Some(s) => Ok(Some(serde_json::from_str(&s).map_err(|e| e.to_string())?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn server_rev(&self) -> Result<i64, String> {
+        Ok(self.get_kv("server_rev")?.and_then(|v| v.parse().ok()).unwrap_or(0))
+    }
+
+    pub fn set_server_rev(&self, rev: i64) -> Result<(), String> {
+        self.set_kv("server_rev", &rev.to_string())
+    }
+
+    /// 记录 HTTP 同步冲突（远端版本已生效，本地副本留存供手动合并）。
+    pub fn save_http_conflict(
+        &self, entity_type: &str, entity_id: &str, local: &str, remote: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO conflicts (id,entity_type,entity_id,local,remote,detected_at)
+             VALUES (?1,?2,?3,?4,?5,?6)",
+            params![
+                uuid::Uuid::new_v4().to_string(), entity_type, entity_id,
+                local, remote, chrono::Utc::now().to_rfc3339(),
+            ],
+        ).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn entity_rev(&self, entity_type: &str, entity_id: &str) -> Result<i64, String> {
+        let conn = self.conn.lock().unwrap();
+        let v: Option<i64> = conn.query_row(
+            "SELECT rev FROM entity_revs WHERE entity_type = ?1 AND entity_id = ?2",
+            params![entity_type, entity_id], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+        Ok(v.unwrap_or(0))
+    }
+
+    pub fn set_entity_rev(&self, entity_type: &str, entity_id: &str, rev: i64) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO entity_revs (entity_type, entity_id, rev) VALUES (?1, ?2, ?3)
+             ON CONFLICT(entity_type, entity_id) DO UPDATE SET rev=excluded.rev",
+            params![entity_type, entity_id, rev]).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// 应用服务端变更（带 rev）：直接覆盖实体 + 记录 entity_rev。
+    pub fn apply_server_changes(&self, changes: &[serde_json::Value], server_rev: i64) -> Result<usize, String> {
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let mut applied = 0;
+        for c in changes {
+            let entity_type = c.get("entity_type").and_then(|v| v.as_str()).unwrap_or("task");
+            let entity_id = c.get("entity_id").and_then(|v| v.as_str()).unwrap_or("");
+            let rev = c.get("rev").and_then(|v| v.as_i64()).unwrap_or(server_rev);
+            let mut payload = c.get("payload").cloned().unwrap_or(serde_json::Value::Null);
+            if let Some(obj) = payload.as_object_mut() { obj.remove("_rev"); }
+            let data = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+            let deleted = payload.get("deleted").and_then(|v| v.as_bool()).unwrap_or(false);
+            let sort_order = payload.get("sort_order").and_then(|v| v.as_i64()).unwrap_or(0);
+            let updated_at = payload.get("updated_at").and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| c.get("timestamp").and_then(|v| v.as_str()).unwrap_or("").to_string());
+            let table = match entity_type {
+                "task" => "tasks",
+                "directory" => "directories",
+                "category" => "categories",
+                "template" => "templates",
+                _ => "",
+            };
+            if table.is_empty() { continue; }
+            let sql = match entity_type {
+                "task" => format!("INSERT INTO tasks (id,directory_id,category_id,status,due_date,updated_at,deleted,sort_order,data)
+                    VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+                    ON CONFLICT(id) DO UPDATE SET directory_id=excluded.directory_id,category_id=excluded.category_id,
+                    status=excluded.status,due_date=excluded.due_date,updated_at=excluded.updated_at,
+                    deleted=excluded.deleted,sort_order=excluded.sort_order,data=excluded.data"),
+                _ => format!("INSERT INTO {table} (id,updated_at,deleted,sort_order,data)
+                    VALUES (?1,?2,?3,?4,?5)
+                    ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at,deleted=excluded.deleted,
+                    sort_order=excluded.sort_order,data=excluded.data"),
+            };
+            let d = payload.get("directory_id").cloned().unwrap_or(serde_json::Value::Null);
+            let cat = payload.get("category_id").cloned().unwrap_or(serde_json::Value::Null);
+            let status = payload.get("status").and_then(|v| v.as_str()).unwrap_or("todo");
+            let due = payload.get("due_date").cloned().unwrap_or(serde_json::Value::Null);
+            let j = |v: &serde_json::Value| -> Option<String> {
+                if v.is_null() { None } else { Some(v.as_str().unwrap_or("").to_string()) }
+            };
+            if entity_type == "task" {
+                tx.execute(&sql, params![entity_id, j(&d), j(&cat), status, j(&due), updated_at, deleted as i32, sort_order, data]).map_err(|e| e.to_string())?;
+            } else {
+                tx.execute(&sql, params![entity_id, updated_at, deleted as i32, sort_order, data]).map_err(|e| e.to_string())?;
+            }
+            let et = entity_type.to_string();
+            let eid = entity_id.to_string();
+            tx.execute("INSERT INTO entity_revs (entity_type,entity_id,rev) VALUES (?1,?2,?3)
+                ON CONFLICT(entity_type,entity_id) DO UPDATE SET rev=excluded.rev",
+                params![et, eid, rev]).ok();
+            applied += 1;
+        }
+        tx.execute("INSERT INTO kv (key,value) VALUES ('server_rev',?1)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![server_rev.to_string()]).ok();
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(applied)
+    }
+
+    /// 全量替换本地缓存（首连 snapshot）：清空实体与变更队列。
+    pub fn replace_snapshot(
+        &self, tasks: &[Task], dirs: &[Directory], cats: &[Category], tpls: &[Template], server_rev: i64,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        for table in ["tasks", "directories", "categories", "templates", "entity_revs", "change_logs"] {
+            tx.execute(&format!("DELETE FROM {table}"), []).map_err(|e| e.to_string())?;
+        }
+        for t in tasks {
+            let data = serde_json::to_string(t).map_err(|e| e.to_string())?;
+            tx.execute("INSERT INTO tasks (id,directory_id,category_id,status,due_date,updated_at,deleted,sort_order,data)
+                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![t.id,t.directory_id,t.category_id,
+                    serde_json::to_value(&t.status).unwrap().as_str().unwrap(),
+                    t.due_date,t.updated_at,t.deleted as i32,t.sort_order,data]).ok();
+        }
+        for d in dirs {
+            let data = serde_json::to_string(d).map_err(|e| e.to_string())?;
+            tx.execute("INSERT INTO directories (id,parent_id,updated_at,deleted,sort_order,data)
+                VALUES (?1,?2,?3,?4,?5,?6)",
+                params![d.id,d.parent_id,d.updated_at,d.deleted as i32,d.sort_order,data]).ok();
+        }
+        for c in cats {
+            let data = serde_json::to_string(c).map_err(|e| e.to_string())?;
+            tx.execute("INSERT INTO categories (id,updated_at,deleted,sort_order,data)
+                VALUES (?1,?2,?3,?4,?5)",
+                params![c.id,c.updated_at,c.deleted as i32,c.sort_order,data]).ok();
+        }
+        for t in tpls {
+            let data = serde_json::to_string(t).map_err(|e| e.to_string())?;
+            tx.execute("INSERT INTO templates (id,updated_at,deleted,sort_order,data)
+                VALUES (?1,?2,?3,?4,?5)",
+                params![t.id,t.updated_at,t.deleted as i32,t.sort_order,data]).ok();
+        }
+        tx.execute("INSERT INTO kv (key,value) VALUES ('server_rev',?1)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![server_rev.to_string()]).ok();
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     /// 重置同步游标：换了 WebDAV 地址或数据目录后，需要重新全量推送

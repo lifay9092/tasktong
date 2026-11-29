@@ -1,0 +1,209 @@
+//! Axum HTTP API handlers。
+
+use std::sync::{Arc, Mutex};
+use std::convert::Infallible;
+
+use axum::{
+    Json, Router,
+    response::sse::{Event, KeepAlive, Sse},
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde::Deserialize;
+use tokio::sync::broadcast;
+use futures::Stream;
+
+use crate::models::*;
+use crate::store::Store;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub store: Arc<Mutex<Store>>,
+    pub token: String,
+    /// 变更广播（SSE）。每条成功写入的变更发一个 rev 事件。
+    pub event_tx: broadcast::Sender<i64>,
+}
+
+impl AppState {
+    pub fn new(store: Arc<Mutex<Store>>, token: String) -> Self {
+        let (event_tx, _) = broadcast::channel(256);
+        Self { store, token, event_tx }
+    }
+
+    /// 广播新 rev（订阅者数量超过容量时忽略即可）。
+    pub fn broadcast_rev(&self, rev: i64) {
+        let _ = self.event_tx.send(rev);
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SyncQuery {
+    #[serde(default)]
+    since: i64,
+    #[serde(default = "default_limit")]
+    limit: i64,
+}
+
+fn default_limit() -> i64 { 500 }
+
+pub fn router(state: AppState) -> Router {
+    let protected = Router::new()
+        .route("/v1/snapshot", get(snapshot_handler))
+        .route("/v1/sync", get(pull_handler).post(push_handler))
+        .route("/v1/import", post(import_handler))
+        .route("/v1/events", get(events_handler))
+        .layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
+
+    Router::new()
+        .route("/health", get(health_handler))
+        .route("/v1/auth/verify", post(verify_handler))
+        .merge(protected)
+        .with_state(state)
+}
+
+async fn auth_middleware(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let authorized = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|t| t == state.token)
+        .unwrap_or(false);
+    if !authorized {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorResponse {
+                error: "unauthorized".into(),
+                message: "invalid or missing token".into(),
+            }),
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
+async fn health_handler(State(state): State<AppState>) -> Result<Json<HealthResponse>, ApiError> {
+    Ok(Json(HealthResponse {
+        status: "ok".into(),
+        rev: state.store.lock().unwrap().server_rev()?,
+        version: env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+async fn verify_handler(
+    State(state): State<AppState>,
+    Json(body): Json<VerifyRequest>,
+) -> Response {
+    if body.token == state.token {
+        Json(VerifyResponse { ok: true }).into_response()
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorResponse {
+                error: "unauthorized".into(),
+                message: "invalid token".into(),
+            }),
+        )
+            .into_response()
+    }
+}
+
+async fn snapshot_handler(State(state): State<AppState>) -> Result<Json<SnapshotResponse>, ApiError> {
+    Ok(Json(state.store.lock().unwrap().snapshot()?))
+}
+
+async fn pull_handler(
+    State(state): State<AppState>,
+    Query(q): Query<SyncQuery>,
+) -> Result<Json<PullResponse>, ApiError> {
+    Ok(Json(state.store.lock().unwrap().pull(q.since, q.limit)?))
+}
+
+async fn push_handler(
+    State(state): State<AppState>,
+    Json(body): Json<PushRequest>,
+) -> Result<Json<PushResponse>, ApiError> {
+    let result = state.store.lock().unwrap().push(&body)?;
+    if result.applied > 0 && result.server_rev > 0 {
+        state.broadcast_rev(result.server_rev);
+    }
+    Ok(Json(result))
+}
+
+async fn import_handler(
+    State(state): State<AppState>,
+    Json(body): Json<ImportRequest>,
+) -> Result<Json<ImportResponse>, ApiError> {
+    let result = state.store.lock().unwrap().import(&body)?;
+    if result.imported > 0 {
+        state.broadcast_rev(result.server_rev);
+    }
+    Ok(Json(result))
+}
+
+/// SSE 事件流：先补发 since 之后的历史变更，再持续广播新 rev。
+async fn events_handler(
+    State(state): State<AppState>,
+    Query(q): Query<SyncQuery>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let mut rx = state.event_tx.subscribe();
+    let since = q.since;
+    let store = state.store.clone();
+
+    let stream = async_stream::stream! {
+        // 1) 补发 since 之后已有的变更（最多 500 条）
+        if let Ok(pull) = { let s = store.lock().unwrap(); s.pull(since, 500) } {
+            for c in pull.changes {
+                let data = serde_json::json!({
+                    "rev": c.rev,
+                    "entity_type": c.entity_type,
+                    "entity_id": c.entity_id,
+                }).to_string();
+                yield Ok(Event::default().event("change").data(data));
+            }
+        }
+        // 2) 持续监听广播
+        loop {
+            match rx.recv().await {
+                Ok(rev) => {
+                    let data = serde_json::json!({"rev": rev}).to_string();
+                    yield Ok(Event::default().event("change").data(data));
+                }
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    let data = serde_json::json!({"rev": -1, "lagged": n}).to_string();
+                    yield Ok(Event::default().event("heartbeat").data(data));
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    };
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+/// 统一错误转 500。
+struct ApiError(String);
+
+impl From<String> for ApiError {
+    fn from(e: String) -> Self { Self(e) }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        tracing::error!("api error: {}", self.0);
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: "internal".into(),
+                message: self.0,
+            }),
+        )
+            .into_response()
+    }
+}

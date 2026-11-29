@@ -1,0 +1,29 @@
+name: task_app_mobile
+description: 云任务 / 任务通 — Flutter 移动端（与 Tauri 桌面端通过 WebDAV 协同）
+publish_to: none
+version: 1.0.0+1
+environment:
+  sdk: ^3.11.3
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  flutter_riverpod: 3.3.2
+  http: 1.6.0
+  flutter_secure_storage: 11.2.0
+  flutter_local_notifications: 22.3.3
+  timezone: 0.11.2
+  uuid: 4.6.0
+  intl: 0.20.3
+  table_calendar: 3.3.0
+  path_provider: 2.1.6
+  sqflite: 2.4.2+1
+  sqflite_common_ffi: 2.4.0+3
+  path: ^1.9.1
+  flutter_slidable: 4.0.3
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+flutter:
+  uses-material-design: true

@@ -1,0 +1,13 @@
+# Cargo build artifacts
+/target/
+
+# 本地数据库（含用户数据，不入库）
+*.db
+*.db-shm
+*.db-wal
+
+# 本地 TLS 证书 / 私钥（部署时放到服务器上，不入库）
+*.pem
+*.key
+cert.pem
+key.pem

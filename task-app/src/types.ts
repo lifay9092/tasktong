@@ -94,6 +94,12 @@ export interface SyncConfig {
   mode: 'auto' | 'manual'
   poll_interval_sec: number
   conflict: 'lastWrite' | 'ask'
+  backend?: 'webdav' | 'http'
+}
+
+export interface HttpConfig {
+  base_url: string
+  insecure?: boolean
 }
 
 export interface ReminderConfig {
@@ -107,6 +113,7 @@ export interface ReminderConfig {
 export interface AppSettings {
   webdav: WebdavConfig
   sync: SyncConfig
+  http: HttpConfig
   reminder: ReminderConfig
   /** 全局快捷键（加速器字符串，空=不启用） */
   shortcut: string

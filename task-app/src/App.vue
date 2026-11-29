@@ -513,13 +513,15 @@ const showSettings = ref(false)
 const draft = ref<AppSettings | null>(null)
 const testResult = ref('')
 const resyncMsg = ref('')
+const httpTokenDraft = ref('')
 
 function openSettings() {
   draft.value = settings.value
     ? JSON.parse(JSON.stringify(settings.value))
       : {
         webdav: { url: '', username: '', password: '', dir: 'task-app' },
-        sync: { mode: 'auto', poll_interval_sec: 20, conflict: 'lastWrite' },
+        sync: { mode: 'auto', poll_interval_sec: 20, conflict: 'lastWrite', backend: 'webdav' },
+        http: { base_url: '', insecure: false },
         reminder: {
           offsets: [10],
           default_enabled: false,
@@ -532,18 +534,61 @@ function openSettings() {
         view_prefs: {},
       }
   testResult.value = ''
+  httpTokenDraft.value = ''
   shortcutDraft.value = draft.value?.shortcut ?? ''
   shortcutMsg.value = ''
   showSettings.value = true
+}
+
+async function persistHttpToken() {
+  const t = httpTokenDraft.value.trim()
+  if (t) await api.saveHttpToken(t)
 }
 
 async function testConnection() {
   if (!draft.value) return
   testResult.value = '测试中…'
   try {
-    testResult.value = await api.testWebdav(draft.value.webdav)
+    if (draft.value.sync?.backend === 'http') {
+      await persistHttpToken()
+      if (httpTokenDraft.value.trim().length === 0) {
+        const saved = await api.getHttpTokenExists()
+        if (!saved) throw new Error('API Token 未保存：请在「服务地址」下方的「API Token」输入框填入 sync-server 启动时的 --token 值（不是 WebDAV 密码），填完点击别处或点保存设置')
+      }
+      testResult.value = await api.testHttpConnection(draft.value.http ?? { base_url: '' })
+    } else {
+      testResult.value = await api.testWebdav(draft.value.webdav)
+    }
   } catch (e) {
     testResult.value = `失败：${e}`
+  }
+}
+
+/** 首次接入 HTTP 权威源：从服务端拉取全量快照覆盖本地缓存 */
+async function bootstrapHttp() {
+  if (!draft.value) return
+  resyncMsg.value = '拉取全量中…'
+  try {
+    if (httpTokenDraft.value.trim()) await api.saveHttpToken(httpTokenDraft.value.trim())
+    const n = await api.httpBootstrap()
+    resyncMsg.value = `完成：已拉取 ${n} 条实体`
+    await reload()
+  } catch (e) {
+    resyncMsg.value = `失败：${e}`
+  }
+}
+
+/** 从 WebDAV legacy 迁移：把本地缓存全量导入服务端 */
+async function importHttp() {
+  if (!draft.value) return
+  resyncMsg.value = '上传本地数据中…'
+  try {
+    await persistHttpToken()
+    const n = await api.httpImportLocal()
+    resyncMsg.value = `完成：已导入 ${n} 条实体到服务端`
+    await reload()
+  } catch (e) {
+    resyncMsg.value = `失败：${e}`
   }
 }
 
@@ -552,6 +597,7 @@ async function doResync() {
   if (!draft.value) return
   resyncMsg.value = '全量同步中…'
   try {
+    if (httpTokenDraft.value.trim()) await api.saveHttpToken(httpTokenDraft.value.trim())
     await api.saveSettings(draft.value)
     settings.value = draft.value
     const r = await api.resyncAll()
@@ -564,6 +610,7 @@ async function doResync() {
 
 async function saveSettings() {
   if (!draft.value) return
+  if (httpTokenDraft.value.trim()) await api.saveHttpToken(httpTokenDraft.value.trim())
   await api.saveSettings(draft.value)
   settings.value = draft.value
   applyTheme((draft.value.theme as Theme) || 'system')
@@ -919,7 +966,37 @@ function toggleOffset(m: number) {
         <h3>设置</h3>
 
         <section>
-          <h4>WebDAV 云端</h4>
+          <h4>同步后端</h4>
+          <label>后端
+            <select v-model="draft.sync.backend">
+              <option value="http">任务通云（单权威源，推荐）</option>
+              <option value="webdav">WebDAV（legacy）</option>
+            </select>
+          </label>
+          <div class="field-hint">单权威源：所有端共享同一服务端数据库，本地仅作缓存。</div>
+          <template v-if="draft.sync.backend === 'http'">
+            <label>服务地址
+              <input v-model="draft.http.base_url" placeholder="https://your.domain:8787/" />
+            </label>
+            <label>API Token
+              <input v-model="httpTokenDraft" type="password" placeholder="填 sync-server 的 --token 值（不是 WebDAV 密码）" @blur="persistHttpToken" />
+            </label>
+            <label class="check">
+              <input v-model="draft.http.insecure" type="checkbox" />
+              <span>跳过 TLS 证书校验（自签证书未内置 CA 时勾选）</span>
+            </label>
+            <div class="field-hint secure-hint">🔐 Token 加密保存在系统凭据管理器，不写入数据库。<br/>它来自启动 sync-server 时的 --token 参数，不是 WebDAV 密码。<br/>填写后点击输入框外或"保存设置"才会保存。</div>
+            <div class="row">
+              <button @click="testConnection">测试连接</button>
+              <button @click="bootstrapHttp">拉取全量快照</button>
+              <button @click="importHttp">上传本地数据</button>
+              <span class="test-result">{{ testResult }}</span>
+            </div>
+          </template>
+        </section>
+
+        <section v-if="draft.sync?.backend !== 'http'">
+          <h4>WebDAV 云端（legacy）</h4>
           <label>服务地址
             <input v-model="draft.webdav.url" placeholder="https://dav.example.com/remote.php/dav/files/user/" />
           </label>

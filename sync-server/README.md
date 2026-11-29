@@ -1,0 +1,66 @@
+# 任务通 Sync Server
+
+单权威数据源服务（Rust + Axum + SQLite）。桌面端 / APP 端本地 SQLite 仅作离线缓存，所有数据从本服务推拉。
+
+## 构建
+
+```bash
+cargo build --release
+# 产物 target/release/sync-server.exe
+```
+
+## 运行
+
+开发（明文 HTTP，仅本机/内网测试）：
+
+```bash
+sync-server --token 你的密钥 --listen 127.0.0.1:8787 --db ./sync-server.db
+```
+
+正式（HTTPS，自签证书）：
+
+```bash
+sync-server --token 你的密钥 \
+  --listen 0.0.0.0:8787 \
+  --db /opt/tasktong/sync-server.db \
+  --tls-cert /opt/tasktong/cert.pem \
+  --tls-key /opt/tasktong/key.pem
+```
+
+也可用环境变量：`SYNC_TOKEN` / `SYNC_LISTEN` / `SYNC_DB` / `SYNC_TLS_CERT` / `SYNC_TLS_KEY`。
+
+## API
+
+契约见 `../HTTP-API契约.md`。核心端点：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/health` | 健康检查（无需 token） |
+| POST | `/v1/auth/verify` | 验证 token |
+| GET | `/v1/snapshot` | 全量快照（首连） |
+| GET | `/v1/sync?since=&limit=` | 拉取变更 |
+| POST | `/v1/sync` | 推送变更 |
+| POST | `/v1/import` | 从 WebDAV 快照导入 |
+
+除 `/health` 外均需 `Authorization: Bearer <token>`。
+
+## 自签证书生成（示例）
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem \
+  -days 3650 -subj "/CN=your.domain" \
+  -addext "subjectAltName=DNS:your.domain,IP:你的服务器IP"
+```
+
+客户端须内置此 `cert.pem` 作为信任根（推荐），或在设置中显式选择跳过校验（不推荐）。
+
+## 数据库
+
+SQLite 单文件，表：`entities`（当前实体）、`changes`（变更日志）、`kv`（全局 rev）。
+`server_rev` 单调递增，是唯一权威时序。建议定期备份该文件。
+
+## 测试
+
+```bash
+cargo test     # 7 项：幂等、游标、冲突、更新、删除、导入、分页
+```

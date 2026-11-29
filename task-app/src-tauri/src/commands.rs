@@ -5,18 +5,23 @@ use std::sync::{Arc, Mutex};
 use tauri::State;
 
 use crate::db::Store;
+use crate::http_sync::{HttpSyncConfig, HttpSyncEngine};
 use crate::models::*;
+use crate::secure_store;
 use crate::sync::SyncEngine;
 
+#[derive(Clone)]
 pub struct AppState {
     pub store: Arc<Mutex<Store>>,
     pub sync: SyncEngine,
+    pub http_sync: HttpSyncEngine,
 }
 
 impl AppState {
     pub fn new_arc(store: Arc<Mutex<Store>>) -> Self {
         let sync = SyncEngine::new(store.clone());
-        Self { store, sync }
+        let http_sync = HttpSyncEngine::new(store.clone());
+        Self { store, sync, http_sync }
     }
 }
 
@@ -330,11 +335,29 @@ pub fn parse_task_text(text: String) -> R<crate::parse::ParsedTask> {
 
 #[tauri::command]
 pub async fn sync_now(state: State<'_, AppState>) -> Result<SyncResult, String> {
-    let cfg = {
+    let (backend, webdav, http_cfg, token) = {
         let store = state.store.lock().unwrap();
-        store.get_settings()?.webdav
+        let settings = store.get_settings()?;
+        (settings.sync.backend.clone(), settings.webdav, settings.http.clone(), secure_store::get_token().unwrap_or_default())
     };
-    state.sync.sync(&cfg).await
+    if backend == "http" {
+        if http_cfg.base_url.trim().is_empty() || token.is_empty() {
+            return Err("请先配置 HTTP 服务地址和 token".into());
+        }
+        let result = state.http_sync.sync(&HttpSyncConfig {
+            base_url: http_cfg.base_url,
+            token,
+            insecure: http_cfg.insecure,
+        }).await?;
+        Ok(SyncResult {
+            pulled: result.pulled,
+            pushed: result.applied,
+            conflicts: result.conflicts,
+            last_sync_at: chrono::Utc::now().to_rfc3339(),
+        })
+    } else {
+        state.sync.sync(&webdav).await
+    }
 }
 
 /// 重置推送游标后全量同步（换目录/换服务器/数据不一致时用）
@@ -351,6 +374,64 @@ pub async fn resync_all(state: State<'_, AppState>) -> Result<SyncResult, String
 #[tauri::command]
 pub async fn test_webdav(cfg: WebdavConfig) -> Result<String, String> {
     SyncEngine::test_connection(&cfg).await
+}
+
+// ==================== HTTP 单权威源 ====================
+
+#[tauri::command]
+pub async fn test_http_connection(cfg: HttpConfig) -> Result<String, String> {
+    let token = secure_store::get_token()?;
+    if token.is_empty() {
+        return Err("请先保存 API token".into());
+    }
+    HttpSyncEngine::test_connection(&HttpSyncConfig {
+        base_url: cfg.base_url,
+        token,
+        insecure: cfg.insecure,
+    }).await
+}
+
+#[tauri::command]
+pub async fn http_bootstrap(state: State<'_, AppState>) -> Result<usize, String> {
+    let (cfg, token) = {
+        let store = state.store.lock().unwrap();
+        let settings = store.get_settings()?;
+        (settings.http.clone(), secure_store::get_token().unwrap_or_default())
+    };
+    if cfg.base_url.trim().is_empty() || token.is_empty() {
+        return Err("请先配置 HTTP 服务地址和 token".into());
+    }
+    state.http_sync.bootstrap(&HttpSyncConfig {
+        base_url: cfg.base_url,
+        token,
+        insecure: cfg.insecure,
+    }).await
+}
+
+#[tauri::command]
+pub fn save_http_token(token: String) -> Result<(), String> {
+    secure_store::set_token(&token)
+}
+
+/// 从 WebDAV legacy 迁移：把本地缓存全量导入服务端。
+#[tauri::command]
+pub async fn http_import_local(state: State<'_, AppState>) -> Result<usize, String> {
+    let (cfg, token) = {
+        let store = state.store.lock().unwrap();
+        let settings = store.get_settings()?;
+        (settings.http.clone(), secure_store::get_token().unwrap_or_default())
+    };
+    if cfg.base_url.trim().is_empty() || token.is_empty() {
+        return Err("请先配置 HTTP 服务地址和 token".into());
+    }
+    state.http_sync.import_local_data(&HttpSyncConfig {
+        base_url: cfg.base_url, token, insecure: cfg.insecure,
+    }).await
+}
+
+#[tauri::command]
+pub fn http_token_exists() -> Result<bool, String> {
+    Ok(!secure_store::get_token()?.is_empty())
 }
 
 // ==================== 冲突 ====================

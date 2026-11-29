@@ -1,0 +1,280 @@
+//! HTTP 单权威源同步引擎（与 sync-server API v1 对齐）。
+//! WebDAV 引擎保留在 sync.rs 中作为 legacy。
+
+use std::sync::{Arc, Mutex};
+
+use reqwest::Client;
+use tokio::sync::watch;
+use futures::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::db::Store;
+use crate::models::*;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HttpSyncConfig {
+    pub base_url: String,
+    pub token: String,
+    #[serde(default)]
+    pub insecure: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HttpSyncResult {
+    pub applied: usize,
+    pub pulled: usize,
+    pub server_rev: i64,
+    pub conflicts: usize,
+}
+
+#[derive(Clone)]
+pub struct HttpSyncEngine {
+    pub store: Arc<Mutex<Store>>,
+}
+
+impl HttpSyncEngine {
+    pub fn new(store: Arc<Mutex<Store>>) -> Self {
+        Self { store }
+    }
+
+    fn client(cfg: &HttpSyncConfig) -> Result<Client, String> {
+        let mut b = Client::builder().timeout(std::time::Duration::from_secs(30));
+        if cfg.insecure {
+            b = b.danger_accept_invalid_certs(true);
+        }
+        b.build().map_err(|e| e.to_string())
+    }
+
+    fn url(cfg: &HttpSyncConfig, path: &str) -> String {
+        format!("{}/{}", cfg.base_url.trim_end_matches('/'), path.trim_start_matches('/'))
+    }
+
+    pub async fn test_connection(cfg: &HttpSyncConfig) -> Result<String, String> {
+        let client = Self::client(cfg)?;
+        let health: Value = client
+            .get(Self::url(cfg, "health"))
+            .send().await.map_err(|e| format!("连接健康检查失败: {e}"))?
+            .json().await.map_err(|e| e.to_string())?;
+        let verify: Value = client
+            .post(Self::url(cfg, "v1/auth/verify"))
+            .header("Authorization", format!("Bearer {}", cfg.token))
+            .json(&json!({"token": cfg.token}))
+            .send().await.map_err(|e| format!("验证 token 失败: {e}"))?
+            .json().await.map_err(|e| e.to_string())?;
+        if verify.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err("token 验证失败".into());
+        }
+        Ok(format!("连接成功 ✔ 服务端 rev={}", health.get("rev").map(|v| v.to_string()).unwrap_or_default()))
+    }
+
+    /// 首次接入：全量快照覆盖本地缓存。
+    pub async fn bootstrap(&self, cfg: &HttpSyncConfig) -> Result<usize, String> {
+        let client = Self::client(cfg)?;
+        let resp = client
+            .get(Self::url(cfg, "v1/snapshot"))
+            .header("Authorization", format!("Bearer {}", cfg.token))
+            .send().await.map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("拉取快照返回 {}", resp.status()));
+        }
+        let data: Value = resp.json().await.map_err(|e| e.to_string())?;
+        let parse = |key: &str| -> Result<Vec<Value>, String> {
+            Ok(data.get(key).and_then(|v| v.as_array()).cloned().unwrap_or_default())
+        };
+        let tasks: Vec<Task> = parse("tasks")?.iter()
+            .filter_map(|v| serde_json::from_value(v.clone()).ok()).collect();
+        let dirs: Vec<Directory> = parse("directories")?.iter()
+            .filter_map(|v| serde_json::from_value(v.clone()).ok()).collect();
+        let cats: Vec<Category> = parse("categories")?.iter()
+            .filter_map(|v| serde_json::from_value(v.clone()).ok()).collect();
+        let tpls: Vec<Template> = parse("templates")?.iter()
+            .filter_map(|v| serde_json::from_value(v.clone()).ok()).collect();
+        let rev = data.get("server_rev").and_then(|v| v.as_i64()).unwrap_or(0);
+        let n = tasks.len() + dirs.len() + cats.len() + tpls.len();
+        let store = self.store.lock().unwrap();
+        store.replace_snapshot(&tasks, &dirs, &cats, &tpls, rev)?;
+        Ok(n)
+    }
+
+    /// 把本地缓存（原 WebDAV 时代数据）全量导入服务端，保留原 ID。
+    pub async fn import_local_data(&self, cfg: &HttpSyncConfig) -> Result<usize, String> {
+        let client = Self::client(cfg)?;
+        let (tasks, dirs, cats, tpls) = {
+            let store = self.store.lock().unwrap();
+            (
+                store.list_tasks()?,
+                store.list_directories()?,
+                store.list_categories()?,
+                store.list_templates()?,
+            )
+        };
+        let body = json!({
+            "tasks": tasks,
+            "directories": dirs,
+            "categories": cats,
+            "templates": tpls,
+        });
+        let resp = client.post(Self::url(cfg, "v1/import"))
+            .header("Authorization", format!("Bearer {}", cfg.token))
+            .json(&body)
+            .send().await.map_err(|e| e.to_string())?;
+        if !resp.status().is_success() { return Err(format!("导入返回 {}", resp.status())); }
+        let data: Value = resp.json().await.map_err(|e| e.to_string())?;
+        let imported = data.get("imported").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let rev = data.get("server_rev").and_then(|v| v.as_i64()).unwrap_or(0);
+        self.store.lock().unwrap().set_server_rev(rev)?;
+        Ok(imported)
+    }
+
+    /// SSE 实时监听：收到 change 事件时通过 watch 通道通知（rev）。
+    /// 断线自动重连；[stop] 收到 true 时退出。
+    pub async fn listen_events(
+        &self,
+        cfg: HttpSyncConfig,
+        rev_tx: watch::Sender<i64>,
+        mut stop: watch::Receiver<bool>,
+    ) {
+        loop {
+            if *stop.borrow() || stop.changed().await.is_err() { break; }
+            let since = self.store.lock().unwrap().server_rev().unwrap_or(0);
+            let url = Self::url(&cfg, &format!("v1/events?since={since}"));
+            let client = match Self::client(&cfg) { Ok(c) => c, Err(_) => {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await; continue;
+            }};
+            let resp = client.get(&url)
+                .header("Authorization", format!("Bearer {}", cfg.token))
+                .header("Accept", "text/event-stream")
+                .send().await;
+            let resp = match resp { Ok(r) if r.status().is_success() => r, _ => {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await; continue;
+            }};
+            let mut stream = resp.bytes_stream();
+            let mut buf = String::new();
+            let mut event = String::new();
+            loop {
+                tokio::select! {
+                    _ = stop.changed() => { if *stop.borrow() { return; } }
+                    chunk = stream.next() => {
+                        let Some(Ok(bytes)) = chunk else { break; };
+                        buf.push_str(&String::from_utf8_lossy(&bytes));
+                        while let Some(pos) = buf.find('\n') {
+                            let line: String = buf.drain(..=pos).collect();
+                            let line = line.trim();
+                            if let Some(name) = line.strip_prefix("event:") { event = name.trim().to_string(); }
+                            else if let Some(data) = line.strip_prefix("data:") {
+                                if event == "change" {
+                                    if let Ok(v) = serde_json::from_str::<Value>(data.trim()) {
+                                        let rev = v.get("rev").and_then(|x| x.as_i64()).unwrap_or(0);
+                                        if rev > 0 { let _ = rev_tx.send(rev); }
+                                    }
+                                }
+                                event.clear();
+                            } else if line.is_empty() { event.clear(); }
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+    }
+
+    /// 一次完整同步：先推后拉。
+    pub async fn sync(&self, cfg: &HttpSyncConfig) -> Result<HttpSyncResult, String> {
+        let client = Self::client(cfg)?;
+        let auth = format!("Bearer {}", cfg.token);
+
+        // ---- 推送 ----
+        let (device_id, pending) = {
+            let store = self.store.lock().unwrap();
+            let seq = store.last_pushed_seq()?;
+            (store.get_kv("device_id")?.unwrap_or_default(), store.local_changes_since(seq)?)
+        };
+        let mut pushed = 0usize;
+        let mut conflicts = 0usize;
+        let mut server_rev = {
+            let store = self.store.lock().unwrap();
+            store.server_rev()?
+        };
+        if !pending.is_empty() {
+            let mut changes = Vec::new();
+            for c in &pending {
+                let base_rev = {
+                    let store = self.store.lock().unwrap();
+                    store.entity_rev(&c.entity_type.to_string(), &c.entity_id)?
+                };
+                changes.push(json!({
+                    "id": c.id,
+                    "entity_type": c.entity_type,
+                    "entity_id": c.entity_id,
+                    "op": c.op,
+                    "base_rev": base_rev,
+                    "payload": c.payload,
+                    "timestamp": c.timestamp,
+                }));
+            }
+            let resp = client
+                .post(Self::url(cfg, "v1/sync"))
+                .header("Authorization", &auth)
+                .json(&json!({"device_id": device_id, "changes": changes}))
+                .send().await.map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!("推送返回 {}", resp.status()));
+            }
+            let data: Value = resp.json().await.map_err(|e| e.to_string())?;
+            pushed = data.get("applied").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            server_rev = data.get("server_rev").and_then(|v| v.as_i64()).unwrap_or(server_rev);
+            conflicts = data.get("conflicts").and_then(|v| v.as_array())
+                .map(|a| a.len()).unwrap_or(0);
+            // 服务端冲突：记录被覆盖的本地版本
+            if let Some(cs) = data.get("conflicts").and_then(|v| v.as_array()) {
+                for c in cs {
+                    let entity_id = c.get("entity_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let entity_type = c.get("entity_type").and_then(|v| v.as_str()).unwrap_or("task");
+                    let local = {
+                        let store = self.store.lock().unwrap();
+                        store.get_task(entity_id).ok().flatten()
+                    };
+                    if let Some(task) = local {
+                        if let Ok(local_json) = serde_json::to_string(&task) {
+                            let store = self.store.lock().unwrap();
+                            let remote = c.get("server_payload").map(|v| v.to_string()).unwrap_or_default();
+                            let _ = store.save_http_conflict(entity_type, entity_id, &local_json, &remote);
+                        }
+                    }
+                }
+            }
+            // 更新本地游标与每个实体的 base_rev
+            let max_seq = pending.iter().map(|c| c.seq).max().unwrap_or(0);
+            let store = self.store.lock().unwrap();
+            store.set_kv("last_pushed_seq", &max_seq.to_string())?;
+            store.set_server_rev(server_rev)?;
+            for c in &pending {
+                store.set_entity_rev(&c.entity_type.to_string(), &c.entity_id, server_rev)?;
+            }
+        }
+
+        // ---- 拉取 ----
+        let since = {
+            let store = self.store.lock().unwrap();
+            store.server_rev()?
+        };
+        let resp = client
+            .get(Self::url(cfg, &format!("v1/sync?since={since}&limit=500")))
+            .header("Authorization", &auth)
+            .send().await.map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("拉取返回 {}", resp.status()));
+        }
+        let data: Value = resp.json().await.map_err(|e| e.to_string())?;
+        let changes = data.get("changes").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let next_rev = data.get("next_rev").and_then(|v| v.as_i64()).unwrap_or(since);
+        let pulled = {
+            let store = self.store.lock().unwrap();
+            store.apply_server_changes(&changes, next_rev)?
+        };
+
+        Ok(HttpSyncResult { applied: pushed, pulled, server_rev: next_rev, conflicts })
+    }
+}
+

@@ -52,6 +52,19 @@ pub enum EntityType {
     Template,
 }
 
+impl std::fmt::Display for EntityType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = match self {
+            Self::Task => "task",
+            Self::Directory => "directory",
+            Self::Category => "category",
+            Self::Setting => "setting",
+            Self::Template => "template",
+        };
+        write!(f, "{s}")
+    }
+}
+
 // ============ 附件（软连接） ============
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -244,16 +257,20 @@ pub struct SyncConfig {
     /// lastWrite | ask
     #[serde(default = "default_conflict")]
     pub conflict: String,
+    /// 同步后端：webdav(legacy) | http(单权威源)
+    #[serde(default = "default_backend")]
+    pub backend: String,
 }
 
 fn default_sync_mode() -> String { "auto".into() }
 fn default_poll_interval() -> u64 { 20 }
 fn default_conflict() -> String { "lastWrite".into() }
+fn default_backend() -> String { "webdav".into() }
 fn default_shortcut() -> String { "CmdOrCtrl+Shift+N".into() }
 
 impl Default for SyncConfig {
     fn default() -> Self {
-        Self { mode: default_sync_mode(), poll_interval_sec: default_poll_interval(), conflict: default_conflict() }
+        Self { mode: default_sync_mode(), poll_interval_sec: default_poll_interval(), conflict: default_conflict(), backend: default_backend() }
     }
 }
 
@@ -300,6 +317,17 @@ impl Default for ReminderConfig {
     }
 }
 
+// ============ HTTP 单权威源配置 ============
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct HttpConfig {
+    #[serde(default)]
+    pub base_url: String,
+    /// 跳过 TLS 证书校验（token 存系统凭据管理器，不落库）
+    #[serde(default)]
+    pub insecure: bool,
+}
+
 // ============ 全局设置 ============
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -308,6 +336,8 @@ pub struct AppSettings {
     pub webdav: WebdavConfig,
     #[serde(default)]
     pub sync: SyncConfig,
+    #[serde(default)]
+    pub http: HttpConfig,
     #[serde(default)]
     pub reminder: ReminderConfig,
     /// 全局快捷键（加速器字符串，如 "CmdOrCtrl+Shift+N"；空表示不启用）
@@ -325,6 +355,7 @@ impl Default for AppSettings {
         Self {
             webdav: WebdavConfig::default(),
             sync: SyncConfig::default(),
+            http: HttpConfig::default(),
             reminder: ReminderConfig::default(),
             shortcut: default_shortcut(),
             theme: "system".into(),

@@ -1,5 +1,6 @@
 mod commands;
 mod db;
+mod http_sync;
 mod models;
 mod notify;
 mod parse;
@@ -54,10 +55,13 @@ pub fn run() {
             store.seed_defaults().ok();
             let store = Arc::new(Mutex::new(store));
 
-            app.manage(AppState::new_arc(store.clone()));
+            let app_state = AppState::new_arc(store.clone());
+            app.manage(app_state.clone());
 
             // 后台轮询同步（默认 20 秒，可在设置中调整）
             spawn_sync_loop(store.clone());
+            // SSE 实时推送（HTTP 单权威源）；断线由轮询兜底
+            spawn_http_sse(app_state);
             // 到期提醒调度（30 秒粒度）
             notify::spawn(app.handle().clone(), store.clone());
 
@@ -109,6 +113,11 @@ pub fn run() {
             commands::sync_now,
             commands::resync_all,
             commands::test_webdav,
+            commands::test_http_connection,
+            commands::http_bootstrap,
+            commands::save_http_token,
+            commands::http_token_exists,
+            commands::http_import_local,
             commands::list_conflicts,
             commands::resolve_conflict,
             commands::list_notifications,
@@ -160,6 +169,55 @@ fn show_main_window(app: &tauri::AppHandle) {
         let _ = w.unminimize();
         let _ = w.set_focus();
     }
+}
+
+/// HTTP 单权威源 SSE 监听：收到变更事件立即触发一次完整同步。
+/// 设置切换/退出时通过 stop watch 通道停止。
+fn spawn_http_sse(state: AppState) {
+    tauri::async_runtime::spawn(async move {
+        let (rev_tx, mut rev_rx) = tokio::sync::watch::channel::<i64>(0);
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        // 读取设置，HTTP 后端且自动同步时启动
+        let (cfg, token, enabled) = {
+            let s = state.store.lock().unwrap();
+            match s.get_settings() {
+                Ok(set) => (
+                    crate::http_sync::HttpSyncConfig {
+                        base_url: set.http.base_url.clone(),
+                        token: String::new(), // 下面注入
+                        insecure: set.http.insecure,
+                    },
+                    crate::secure_store::get_token().unwrap_or_default(),
+                    set.sync.backend == "http" && set.sync.mode == "auto",
+                ),
+                Err(_) => (Default::default(), String::new(), false),
+            }
+        };
+        if !enabled || cfg.base_url.trim().is_empty() || token.is_empty() { return; }
+        let cfg = crate::http_sync::HttpSyncConfig { token: token.clone(), ..cfg };
+        let engine = state.http_sync.clone();
+        let listen = tokio::spawn(async move {
+            engine.listen_events(cfg, rev_tx, stop_rx).await;
+        });
+        while rev_rx.changed().await.is_ok() {
+            let rev = *rev_rx.borrow_and_update();
+            if rev <= 0 { continue; }
+            // 收到事件 → 立即同步（先推后拉）
+            let (cfg, token) = {
+                let s = state.store.lock().unwrap();
+                match s.get_settings() {
+                    Ok(set) => (set.http.clone(), crate::secure_store::get_token().unwrap_or_default()),
+                    Err(_) => continue,
+                }
+            };
+            if cfg.base_url.trim().is_empty() || token.is_empty() { continue; }
+            let http_cfg = crate::http_sync::HttpSyncConfig {
+                base_url: cfg.base_url, token, insecure: cfg.insecure,
+            };
+            let _ = state.http_sync.sync(&http_cfg).await;
+        }
+        listen.abort();
+    });
 }
 
 /// 后台轮询：周期性拉取远端变更。仅在配置了 WebDAV 且自动同步开启时生效。

@@ -1,0 +1,156 @@
+# 任务通 Sync Server HTTP API 契约 v1（冻结）
+
+> 日期：2026-11-29
+> 状态：**冻结**。后端与桌面端/APP 端实现均以本文为准。
+> 配套设计：`HTTP同步与共享方案.md`；实体字段沿用 `同步协议.md` v1。
+
+## 通用
+
+- Base URL：`https://<host>:<port>`（自签证书，客户端内置 CA 或显式 insecure）
+- 除 `/health` 外所有端点需 `Authorization: Bearer <API_TOKEN>`
+- 请求/响应 JSON 使用 UTF-8；实体字段 snake_case
+- 时间：RFC3339 UTC（与 `chrono::Utc::now().to_rfc3339()` 兼容）
+
+## 错误响应
+
+```json
+{ "error": "unauthorized", "message": "invalid token" }
+```
+
+HTTP 状态码：`400` 参数错误 / `401` token 无效 / `409` 冲突（仅 sync 的 conflicts 字段，非 HTTP 409）/ `500` 服务端错误。
+
+## GET /health
+
+```json
+{ "status": "ok", "rev": 123, "version": "0.1.0" }
+```
+
+## POST /v1/auth/verify
+
+请求：`{ "token": "..." }`
+响应：`{ "ok": true }`；401：`{ "error": "unauthorized", "message": "..." }`
+
+## GET /v1/snapshot
+
+首连/全量重建用。
+
+```json
+{
+  "tasks": [ /* Task v1 */ ],
+  "directories": [ /* Directory v1 */ ],
+  "categories": [ /* Category v1 */ ],
+  "templates": [ /* Template v1 */ ],
+  "server_rev": 123
+}
+```
+
+## GET /v1/sync
+
+参数：
+- `since`: int，客户端已应用的最后 `rev`（首次为 0）
+- `limit`: int，默认 500，最大 1000
+
+```json
+{
+  "changes": [
+    {
+      "id": "uuid",
+      "rev": 123,
+      "entity_type": "task|directory|category|template",
+      "entity_id": "uuid",
+      "op": "add|update|delete",
+      "payload": { /* 完整实体 v1 */ },
+      "timestamp": "2026-11-29T..."
+    }
+  ],
+  "next_rev": 123,
+  "has_more": false,
+  "server_time": "2026-11-29T..."
+}
+```
+
+- `next_rev` = 本批最后一条的 `rev`；无变更时 = 请求的 `since`；
+- 客户端持久化 `next_rev` 到 `kv.server_rev`，下次从这里继续。
+
+## POST /v1/sync
+
+```json
+{
+  "device_id": "uuid",
+  "changes": [
+    {
+      "id": "uuid",
+      "entity_type": "task|directory|category|template",
+      "entity_id": "uuid",
+      "op": "add|update|delete",
+      "base_rev": 120,
+      "payload": { /* 完整实体 v1 */ },
+      "timestamp": "2026-11-29T..."
+    }
+  ]
+}
+```
+
+响应：
+
+```json
+{
+  "applied": 2,
+  "server_rev": 125,
+  "conflicts": [
+    {
+      "id": "uuid",
+      "entity_type": "task",
+      "entity_id": "uuid",
+      "reason": "base_rev_mismatch",
+      "server_payload": { /* 服务端当前实体 */ },
+      "server_rev": 124
+    }
+  ]
+}
+```
+
+服务端规则：
+1. 整个请求在单个 SQLite 事务内处理；
+2. 变更 `id` 已存在 → 幂等跳过（计入 `applied`）；
+3. `base_rev == entities.rev`（或实体不存在且 `base_rev == 0`）→ 接受：
+   - `rev = ++global_rev`；
+   - upsert `entities(type,id,rev,deleted,data)`；
+   - insert `changes(rev,id,type,entity_id,op,payload,timestamp)`；
+4. `base_rev` 不匹配 → 不覆盖，加入 `conflicts`；
+5. `server_rev` = 事务结束后的全局 `rev`。
+
+## GET /v1/events (SSE, 可选)
+
+```
+event: change
+data: {"rev":125,"entity_type":"task","entity_id":"uuid"}
+
+event: heartbeat
+data: {}
+```
+
+- `?since=<rev>`：连接后先补发 since 之后的事件，再持续推送；
+- 每 30 秒 heartbeat 保活；
+- 客户端收到 `change` → 立即 `GET /v1/sync?since=本地rev`；
+- 断线 → 降级为 30 秒轮询。
+
+## POST /v1/import
+
+从 WebDAV 快照导入（保留原 ID），一次性操作。
+
+```json
+{
+  "tasks": [], "directories": [], "categories": [], "templates": []
+}
+→ { "imported": 123, "server_rev": 130 }
+```
+
+- 每条实体作为一次 `add` 变更写入，分配新 `rev`；
+- 若实体已存在则跳过（幂等）；
+- 密码 / 设置不导入。
+
+## 实体格式
+
+沿用 `同步协议.md` v1 的 Task / Directory / Category / Template / Attachment / Subtask。
+唯一差异：ChangeLog 多 `rev`（服务端分配），推送请求多 `base_rev`（客户端基准版本）。
