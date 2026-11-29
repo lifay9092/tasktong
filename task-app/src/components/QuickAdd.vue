@@ -28,6 +28,18 @@ const showParse = ref(false)
 const dueTime = ref('')
 const priority = ref<Priority>('medium')
 
+/** 提醒选项：'off' 表示不提醒，其余为提前分钟数（默认提前 1 小时） */
+const REMIND_OPTIONS = [
+  { value: 'off', label: '不提醒' },
+  { value: '0', label: '到期时' },
+  { value: '5', label: '提前 5 分钟' },
+  { value: '10', label: '提前 10 分钟' },
+  { value: '30', label: '提前 30 分钟' },
+  { value: '60', label: '提前 1 小时' },
+  { value: '1440', label: '提前 1 天' },
+]
+const remind = ref('60')
+
 /** 用户是否手动改过分类（改过就不再自动套默认值） */
 const catTouched = ref(false)
 
@@ -125,6 +137,8 @@ function submit() {
     description: description.value || null,
     priority: priority.value,
     status: 'todo',
+    remind_enabled: remind.value !== 'off',
+    remind_before: remind.value === 'off' ? null : Number(remind.value),
   })
   name.value = ''
   dueDate.value = ''
@@ -185,6 +199,12 @@ function submit() {
       <label>
         <span class="lab-row">到期时间 <i class="opt">可选，含秒</i></span>
         <input v-model="dueTime" type="time" step="1" :disabled="!dueDate" />
+      </label>
+      <label>
+        <span class="lab-row">提醒 <i v-if="!dueDate" class="opt">需先设到期日才会触发</i></span>
+        <select v-model="remind">
+          <option v-for="o in REMIND_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>
+        </select>
       </label>
       <label class="full">
         描述
