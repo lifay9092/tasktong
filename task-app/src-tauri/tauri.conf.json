@@ -44,7 +44,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEM2RUNBMDkzREJBQzhBREIKUldUYmlxemJrNkRzeHBMZGhCVjRXRlFOdFMzVStBYVFweklaYmJlNjRXek5RM3ozL1dIZ0I2bU0K",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDE0NDk0MDMxNTg0Njc3MDQKUldRRWQwWllNVUJKRlB1R3AybTIzdFhjVWJrZkZvSFVMeHhaOFFNYU51ZFNJUWNJNk1NSG1YZVgK",
       "endpoints": [
         "https://github.com/lifay9092/tasktong/releases/latest/download/latest.json"
       ],
