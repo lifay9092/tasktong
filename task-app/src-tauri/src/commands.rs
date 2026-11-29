@@ -246,6 +246,7 @@ pub fn create_task_from_template(
         status: TaskStatus::Todo,
         tags: tpl.tags.clone(),
         sort_order: 0,
+        completed_at: None,
         created_at: String::new(),
         updated_at: String::new(),
         deleted: false,

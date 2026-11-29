@@ -519,6 +519,14 @@ impl Store {
         if task.created_at.is_empty() {
             task.created_at = now_iso();
         }
+        // 完成时间打点：转为 done 且无记录时补记；离开 done（撤销/重开）时清空
+        if task.status == TaskStatus::Done {
+            if task.completed_at.is_none() {
+                task.completed_at = Some(now_iso());
+            }
+        } else {
+            task.completed_at = None;
+        }
         task.updated_at = now_iso();
 
         let data = serde_json::to_string(&task).map_err(|e| e.to_string())?;
@@ -1191,6 +1199,30 @@ mod tests {
         assert_eq!(store.unread_notification_count().unwrap(), 0);
         store.clear_notifications().unwrap();
         assert!(store.list_notifications(10).unwrap().is_empty());
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// 完成时间打点：转 done 时记 completed_at，撤销完成时清空
+    #[test]
+    fn completed_at_stamped_on_status_change() {
+        let (store, path) = temp_store("completedat");
+        let saved = store.upsert_task(serde_json::from_str(r#"{"name":"打点测试"}"#).unwrap()).unwrap();
+        assert!(saved.completed_at.is_none());
+
+        let mut done = saved.clone();
+        done.status = TaskStatus::Done;
+        let done = store.upsert_task(done).unwrap();
+        assert!(done.completed_at.is_some(), "转 done 应打点 completed_at");
+
+        // 保持 done 再次保存：打点时间不应被刷新
+        let again = store.upsert_task(done.clone()).unwrap();
+        assert_eq!(again.completed_at, done.completed_at);
+
+        let mut reopen = done.clone();
+        reopen.status = TaskStatus::Todo;
+        let reopen = store.upsert_task(reopen).unwrap();
+        assert!(reopen.completed_at.is_none(), "撤销完成应清空 completed_at");
         drop(store);
         let _ = std::fs::remove_file(path);
     }

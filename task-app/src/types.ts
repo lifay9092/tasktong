@@ -57,6 +57,8 @@ export interface Task {
   status?: TaskStatus
   tags?: string[]
   sort_order?: number
+  /** 完成时间（状态转为 done 时由后端打点） */
+  completed_at?: string | null
   created_at?: string
   updated_at?: string
   deleted?: boolean

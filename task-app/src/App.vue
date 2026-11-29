@@ -12,6 +12,7 @@ import TemplateManager from './components/TemplateManager.vue'
 import SubtaskListDialog from './components/SubtaskListDialog.vue'
 import ConflictDialog from './components/ConflictDialog.vue'
 import NotificationCenter from './components/NotificationCenter.vue'
+import StatsDialog from './components/StatsDialog.vue'
 import { listen } from '@tauri-apps/api/event'
 import * as api from './api'
 import { confirmAction, promptText } from './dialog'
@@ -67,6 +68,8 @@ const showConflicts = ref(false)
 // 通知中心
 const unreadNotices = ref(0)
 const showNotices = ref(false)
+// 数据统计
+const showStats = ref(false)
 
 const quickAdd = ref<InstanceType<typeof QuickAdd>>()
 
@@ -695,6 +698,7 @@ function toggleOffset(m: number) {
       <button class="notice-btn" :class="{ on: showNotices }" @click="showNotices = true">
         通知<span v-if="unreadNotices" class="badge">{{ unreadNotices > 99 ? '99+' : unreadNotices }}</span>
       </button>
+      <button @click="showStats = true">统计</button>
       <button @click="showCategories = true">分类</button>
       <button @click="showTemplates = true">模板</button>
       <button @click="showSubtasks = true">子任务</button>
@@ -905,6 +909,9 @@ function toggleOffset(m: number) {
       @changed="reload"
       @close="showNotices = false"
     />
+
+    <!-- 数据统计 -->
+    <StatsDialog v-if="showStats" :tasks="tasks" :categories="categories" @close="showStats = false" />
 
     <!-- 设置弹窗 -->
     <div v-if="showSettings" class="modal-mask" @click.self="closeSettings">

@@ -169,6 +169,9 @@ pub struct Task {
     pub tags: Vec<String>,
     #[serde(default)]
     pub sort_order: i64,
+    /// 完成时间（状态转为 done 时打点，撤销完成时清空；统计用）
+    #[serde(default)]
+    pub completed_at: Option<String>,
     #[serde(default)]
     pub created_at: String,
     #[serde(default)]
@@ -459,6 +462,7 @@ mod tests {
             status: TaskStatus::Doing,
             tags: vec!["紧急".into()],
             sort_order: 0,
+            completed_at: None,
             created_at: "2026-11-24T00:00:00Z".into(),
             updated_at: "2026-11-24T00:00:00Z".into(),
             deleted: false,
