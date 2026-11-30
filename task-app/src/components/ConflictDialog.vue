@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { onMounted, ref } from 'vue'
 import * as api from '../api'
 import type { Category, ConflictRecord, Directory, Task } from '../types'
 
@@ -69,6 +69,8 @@ async function load() {
     loading.value = false
   }
 }
+
+onMounted(load)
 
 function valueOf(c: ConflictRecord, side: 'local' | 'remote', key: string): unknown {
   return asRec(side === 'local' ? c.local : c.remote)[key]
