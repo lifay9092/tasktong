@@ -177,7 +177,9 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           TGZ="sync-server-${TAG}-linux-x86_64.tar.gz"
-          tar -czf "$TGZ" -C sync-server/target/release sync-server
+          tar -czf "$TGZ" \
+            -C sync-server/target/release sync-server \
+            -C "${{ github.workspace }}/sync-server" check-update.sh
           sha256sum "$TGZ" > "$TGZ.sha256"
           echo "打包完成：$TGZ"
           ls -lh "$TGZ" "$TGZ.sha256"

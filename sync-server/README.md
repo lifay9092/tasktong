@@ -8,10 +8,29 @@
 
 ```bash
 # 下载 sync-server-<版本>-linux-x86_64.tar.gz 后解压
-tar -xzf sync-server-v0.2.0-linux-x86_64.tar.gz
+tar -xzf sync-server-v0.3.0-linux-x86_64.tar.gz
 chmod +x sync-server
 ./sync-server --version
 ```
+
+## 检查与自动更新
+
+发布包内附 `check-update.sh`，从 GitHub Releases 检查新版本并可选自动安装：
+
+```bash
+# 只检查，不安装（适合 cron / 监控）
+./check-update.sh --check-only
+
+# 检查并交互式确认安装
+./check-update.sh
+
+# 无人值守自动安装（可选：SYSTEMD 服务名会在装完自动重启）
+SERVICE_NAME=tasktong ./check-update.sh --yes
+```
+
+脚本读取本地版本：优先请求运行中服务的 `/health`（无需 token），服务未启动则读取同目录 `.version` 文件；
+发现新版本后从 GitHub 下载对应 `sync-server-vX.Y.Z-linux-x86_64.tar.gz`，用随附 `.sha256` 校验，再原子替换二进制并备份旧版为 `sync-server.bak`。
+可用环境变量覆盖默认行为：`HEALTH_URL`、`INSTALL_DIR`、`SERVICE_NAME`、`REPO`。
 
 本地源码构建（需要 Rust）：
 
