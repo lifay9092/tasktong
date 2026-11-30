@@ -122,6 +122,16 @@ class HttpSyncTransport {
     return asMap(jsonDecode(utf8.decode(r.bodyBytes)));
   }
 
+  /// 删除请求（备份管理等管理端点）。
+  Future<Map<String, dynamic>> _delete(String path) async {
+    final r = await _request(() => _client.delete(Uri.parse(_url(path)), headers: _headers));
+    if (r.statusCode == 401) throw '认证失败：token 无效或已过期';
+    if (r.statusCode < 200 || r.statusCode >= 300) {
+      throw 'DELETE $path 返回 ${r.statusCode}: ${utf8.decode(r.bodyBytes)}';
+    }
+    return asMap(jsonDecode(utf8.decode(r.bodyBytes)));
+  }
+
   /// 健康/认证检查。
   Future<Map<String, dynamic>> checkConnection() async {
     final health = await _get('health');
@@ -282,6 +292,24 @@ class HttpSyncTransport {
       }
       await Future.delayed(retryDelay);
     }
+  }
+
+  /// 列出服务端备份。
+  Future<List<BackupInfo>> listBackups() async {
+    final data = await _get('v1/backups');
+    final list = asMapList(data['backups']);
+    return list.map((e) => BackupInfo.fromJson(asMap(e))).toList();
+  }
+
+  /// 立即生成一个备份（同一天已有则服务端直接返回已有备份）。
+  Future<BackupInfo> createBackup() async {
+    final data = await _post('v1/backups', const <String, dynamic>{});
+    return BackupInfo.fromJson(data);
+  }
+
+  /// 删除指定备份。
+  Future<void> deleteBackup(String name) async {
+    await _delete('v1/backups/${Uri.encodeComponent(name)}');
   }
 
   /// 一次完整同步：先推后拉。

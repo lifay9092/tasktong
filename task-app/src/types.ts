@@ -153,6 +153,13 @@ export interface ApiResponse<T> {
   error: string | null
 }
 
+/** 服务端数据库备份 */
+export interface BackupInfo {
+  name: string
+  size: number
+  created_at: string
+}
+
 /** 通知中心的一条提醒记录 */
 export interface Notification {
   id: string

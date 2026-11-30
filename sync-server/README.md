@@ -71,8 +71,18 @@ sync-server --token 你的密钥 \
 | GET | `/v1/sync?since=&limit=` | 拉取变更 |
 | POST | `/v1/sync` | 推送变更 |
 | POST | `/v1/import` | 从 WebDAV 快照导入 |
+| GET | `/v1/backups` | 列出数据库备份 |
+| POST | `/v1/backups` | 立即备份（当天已有则不重复） |
+| DELETE | `/v1/backups/:name` | 删除指定备份 |
 
 除 `/health` 外均需 `Authorization: Bearer <token>`。
+
+## 数据库备份
+
+- 服务**启动即备份一次**，之后**每 24 小时**备份一次；文件名为 `sync-server-YYYY-MM-DD.db`，同一天不重复生成。
+- 备份使用 SQLite `VACUUM INTO` 生成一致性快照，默认存放在数据库同目录的 `backups/`，可用 `SYNC_BACKUP_DIR` / `--backup-dir` 覆盖。
+- **仅保留最近 30 天**，每次备份后自动清理过期文件；可用 `SYNC_BACKUP_RETENTION_DAYS` 调整天数。
+- 桌面端与 APP 的设置页提供备份管理界面（查看、立即备份、删除），对应上面三个 API。
 
 ## 自签证书生成（示例）
 

@@ -1,5 +1,6 @@
 # 临时目录
 .tmp*/
+.zcode/
 
 # 系统文件
 Thumbs.db

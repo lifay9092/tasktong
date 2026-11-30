@@ -150,6 +150,20 @@ data: {}
 - 若实体已存在则跳过（幂等）；
 - 密码 / 设置不导入。
 
+
+## 备份管理（管理端点，需 Bearer token）
+
+服务端每天自动备份一次数据库（`sync-server-YYYY-MM-DD.db`，VACUUM INTO 一致性快照），仅保留最近 30 天。备份目录默认在数据库同目录 `backups/`，可用 `SYNC_BACKUP_DIR` / `--backup-dir` 覆盖，`SYNC_BACKUP_RETENTION_DAYS` 调整保留天数。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/v1/backups` | 列出备份 → `{ "backups": [{ "name": "sync-server-2026-11-30.db", "size": 4194304, "created_at": "..." }] }`（最新在前） |
+| POST | `/v1/backups` | 立即备份（当天已有则直接返回已有备份）→ `BackupInfo` |
+| DELETE | `/v1/backups/:name` | 删除指定备份（文件名严格校验，防目录穿越）→ `{ "deleted": "..." }` |
+
+- 三个端点均需 `Authorization: Bearer <token>`；
+- `name` 必须严格匹配 `sync-server-YYYY-MM-DD.db`，否则返回 500 错误。
+
 ## 实体格式
 
 沿用 `同步协议.md` v1 的 Task / Directory / Category / Template / Attachment / Subtask。

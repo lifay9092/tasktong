@@ -49,6 +49,15 @@ impl Store {
         Ok(Self { conn })
     }
 
+    /// 生成一致性快照到 target 路径（VACUUM INTO）。调用方需持有 Store 写锁，避免与写入并发。
+    pub fn vacuum_into(&self, target: &Path) -> Result<(), String> {
+        // SQLite 字符串字面量中单引号需转义为两个单引号
+        let target_str = target.to_string_lossy().replace('\'', "''");
+        self.conn
+            .execute_batch(&format!("VACUUM INTO '{target_str}'"))
+            .map_err(|e| format!("VACUUM INTO 失败: {e}"))
+    }
+
     /// 打开内存库（测试用）
     #[cfg(test)]
     pub fn open_in_memory() -> Result<Self, String> {

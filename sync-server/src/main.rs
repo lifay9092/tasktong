@@ -1,15 +1,18 @@
 //! 任务通 Sync Server —— 单权威数据源入口。
 
 mod api;
+mod backup;
 mod config;
 mod models;
 mod store;
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tracing_subscriber::EnvFilter;
 
 use api::AppState;
+use backup::BackupManager;
 use config::Config;
 use store::Store;
 
@@ -23,9 +26,37 @@ async fn main() -> Result<(), String> {
     if let Some(parent) = cfg.db_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建数据库目录失败: {e}"))?;
     }
-    let store = Store::open(&cfg.db_path)?;
-    let state = AppState::new(Arc::new(Mutex::new(store)), cfg.token.clone());
-    let app = api::router(state);
+    let store = Arc::new(Mutex::new(Store::open(&cfg.db_path)?));
+    let backup = Arc::new(BackupManager::new(
+        cfg.db_path.clone(),
+        cfg.backup_dir.clone(),
+        cfg.backup_retention_days,
+    ));
+    let state = AppState::new(store.clone(), cfg.token.clone(), backup.clone());
+    let app = api::router(state.clone());
+
+    // 定时备份：启动即备份一次，之后每 24 小时。同步 VACUUM INTO 放到 blocking 线程执行。
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(24 * 3600));
+        loop {
+            interval.tick().await;
+            let store = store.clone();
+            let backup = backup.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), String> {
+                if let Err(e) = backup.create_backup(&store) {
+                    tracing::warn!("自动备份失败: {e}");
+                }
+                match backup.cleanup() {
+                    Ok(n) if n > 0 => tracing::info!("已清理 {n} 个过期备份"),
+                    Err(e) => tracing::warn!("清理过期备份失败: {e}"),
+                    _ => {}
+                }
+                Ok(())
+            })
+            .await
+            .ok();
+        }
+    });
 
     let tls = match (&cfg.tls_cert, &cfg.tls_key) {
         (Some(cert), Some(key)) => Some(axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)

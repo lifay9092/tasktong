@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core'
 import type {
   ApiResponse,
   AppSettings,
+  BackupInfo,
   Category,
   ConflictRecord,
   Directory,
@@ -67,6 +68,9 @@ export const httpBootstrap = () => invoke<number>('http_bootstrap')
 export const httpImportLocal = () => invoke<number>('http_import_local')
 export const saveHttpToken = (token: string) => invoke<null>('save_http_token', { token })
 export const getHttpTokenExists = () => invoke<boolean>('http_token_exists')
+export const httpListBackups = () => invoke<BackupInfo[]>('http_list_backups')
+export const httpCreateBackup = () => invoke<BackupInfo>('http_create_backup')
+export const httpDeleteBackup = (name: string) => invoke<null>('http_delete_backup', { name })
 
 // ---- 冲突 ----
 export const listConflicts = () => call<ConflictRecord[]>('list_conflicts')

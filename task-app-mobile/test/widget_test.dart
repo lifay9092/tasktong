@@ -96,4 +96,16 @@ void httpProtocolTests() {
     expect(SyncSettings.fromJson({'backend': 'http', 'mode': 'auto'}).backend, 'http');
     expect(const SyncSettings().copyWith(backend: 'http').backend, 'http');
   });
+
+  test('BackupInfo 字段与服务端契约一致', () {
+    final b = BackupInfo.fromJson({
+      'name': 'sync-server-2026-11-30.db',
+      'size': 4096,
+      'created_at': '2026-11-30T00:00:00Z',
+    });
+    expect(b.name, 'sync-server-2026-11-30.db');
+    expect(b.size, 4096);
+    expect(b.createdAt, '2026-11-30T00:00:00Z');
+    expect(b.toJson()['created_at'], b.createdAt);
+  });
 }

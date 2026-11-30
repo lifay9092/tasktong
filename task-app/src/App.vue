@@ -20,7 +20,7 @@ import { relaunch } from '@tauri-apps/plugin-process'
 import * as api from './api'
 import { confirmAction, promptText } from './dialog'
 import { applyTheme, cachedTheme, watchSystemTheme, type Theme } from './theme'
-import type { AppSettings, Category, ConflictRecord, Directory, GroupBy, Task, Template, ViewMode, ViewPrefs } from './types'
+import type { AppSettings, BackupInfo, Category, ConflictRecord, Directory, GroupBy, Task, Template, ViewMode, ViewPrefs } from './types'
 
 const tasks = ref<Task[]>([])
 const directories = ref<Directory[]>([])
@@ -704,6 +704,59 @@ async function applyShortcut() {
   }
 }
 
+// ---------- 服务端备份管理 ----------
+const backups = ref<BackupInfo[]>([])
+const backupBusy = ref(false)
+const backupMsg = ref('')
+
+async function loadBackups() {
+  if (backupBusy.value) return
+  backupBusy.value = true
+  backupMsg.value = ''
+  try {
+    backups.value = await api.httpListBackups()
+  } catch (e) {
+    backupMsg.value = `加载失败：${e instanceof Error ? e.message : e}`
+  } finally {
+    backupBusy.value = false
+  }
+}
+
+async function doCreateBackup() {
+  if (backupBusy.value) return
+  backupBusy.value = true
+  try {
+    const info = await api.httpCreateBackup()
+    backupMsg.value = `已备份：${info.name}`
+    await loadBackups()
+  } catch (e) {
+    backupMsg.value = `备份失败：${e instanceof Error ? e.message : e}`
+  } finally {
+    backupBusy.value = false
+  }
+}
+
+async function doDeleteBackup(name: string) {
+  if (!await confirmAction(`确定删除备份 ${name}？此操作不可恢复。`)) return
+  if (backupBusy.value) return
+  backupBusy.value = true
+  try {
+    await api.httpDeleteBackup(name)
+    backupMsg.value = `已删除：${name}`
+    await loadBackups()
+  } catch (e) {
+    backupMsg.value = `删除失败：${e instanceof Error ? e.message : e}`
+  } finally {
+    backupBusy.value = false
+  }
+}
+
+function fmtBytes(n: number): string {
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / 1024 / 1024).toFixed(1)} MB`
+}
+
 // ---------- 自动更新 ----------
 const appVersion = ref('')
 const updateAvailable = ref<Update | null>(null)
@@ -1175,6 +1228,24 @@ function toggleOffset(m: number) {
           </div>
         </section>
 
+        <section v-if="draft.sync?.backend === 'http'">
+          <h4>备份管理（服务端）</h4>
+          <div class="field-hint">服务端每天自动备份一次，仅保留最近 30 天。备份可在此查看或删除。</div>
+          <div class="row">
+            <button :disabled="backupBusy" @click="loadBackups">刷新列表</button>
+            <button :disabled="backupBusy" @click="doCreateBackup">立即备份</button>
+          </div>
+          <div v-if="backups.length" class="backup-list">
+            <div v-for="b in backups" :key="b.name" class="backup-row">
+              <span class="backup-name">{{ b.name }}</span>
+              <span class="backup-meta">{{ fmtBytes(b.size) }} · {{ b.created_at.slice(0, 19).replace('T', ' ') }}</span>
+              <button :disabled="backupBusy" @click="doDeleteBackup(b.name)">删除</button>
+            </div>
+          </div>
+          <div v-else class="field-hint">暂无备份</div>
+          <div v-if="backupMsg" class="field-hint">{{ backupMsg }}</div>
+        </section>
+
         <section>
           <h4>关于与更新</h4>
           <div class="field-hint">当前版本：v{{ appVersion || '读取中…' }}</div>
@@ -1360,6 +1431,28 @@ function toggleOffset(m: number) {
   margin: -4px 0 12px;
   line-height: 1.5;
 }
+
+.backup-list {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+  margin: 8px 0;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.backup-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-bottom: 1px dashed var(--border);
+  font-size: 12px;
+}
+
+.backup-row:last-child { border-bottom: none; }
+.backup-name { flex: 1; font-family: monospace; }
+.backup-meta { color: var(--text-dim); }
 
 .update-found {
   margin: 6px 0;

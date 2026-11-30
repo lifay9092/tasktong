@@ -532,6 +532,27 @@ class SyncSettings {
       );
 }
 
+/// 服务端数据库备份信息（GET /v1/backups 返回）。
+class BackupInfo {
+  final String name;
+  final int size;
+  final String createdAt;
+
+  const BackupInfo({this.name = '', this.size = 0, this.createdAt = ''});
+
+  factory BackupInfo.fromJson(Map<String, dynamic> j) => BackupInfo(
+        name: asString(j['name']) ?? '',
+        size: asInt(j['size']),
+        createdAt: asString(j['created_at']) ?? '',
+      );
+
+  Map<String, dynamic> toJson() => {
+        'name': name,
+        'size': size,
+        'created_at': createdAt,
+      };
+}
+
 /// HTTP 单权威源连接设置；token 不落库，存安全存储。
 class HttpSettings {
   final String baseUrl;

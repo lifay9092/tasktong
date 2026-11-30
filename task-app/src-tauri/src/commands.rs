@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use tauri::State;
 
 use crate::db::Store;
-use crate::http_sync::{HttpSyncConfig, HttpSyncEngine};
+use crate::http_sync::{BackupInfo, HttpSyncConfig, HttpSyncEngine};
 use crate::models::*;
 use crate::secure_store;
 use crate::sync::SyncEngine;
@@ -432,6 +432,39 @@ pub async fn http_import_local(state: State<'_, AppState>) -> Result<usize, Stri
 #[tauri::command]
 pub fn http_token_exists() -> Result<bool, String> {
     Ok(!secure_store::get_token()?.is_empty())
+}
+
+// ---------- 服务端备份管理 ----------
+
+/// 读取当前 HTTP 配置（服务地址 + token），未配置时返回错误
+fn http_cfg_from_state(state: &AppState) -> Result<HttpSyncConfig, String> {
+    let cfg = {
+        let store = state.store.lock().unwrap();
+        store.get_settings()?.http.clone()
+    };
+    let token = secure_store::get_token().unwrap_or_default();
+    if cfg.base_url.trim().is_empty() || token.is_empty() {
+        return Err("请先配置 HTTP 服务地址和 token".into());
+    }
+    Ok(HttpSyncConfig { base_url: cfg.base_url, token, insecure: cfg.insecure })
+}
+
+#[tauri::command]
+pub async fn http_list_backups(state: State<'_, AppState>) -> Result<Vec<BackupInfo>, String> {
+    let cfg = http_cfg_from_state(&state)?;
+    HttpSyncEngine::list_backups(&cfg).await
+}
+
+#[tauri::command]
+pub async fn http_create_backup(state: State<'_, AppState>) -> Result<BackupInfo, String> {
+    let cfg = http_cfg_from_state(&state)?;
+    HttpSyncEngine::create_backup(&cfg).await
+}
+
+#[tauri::command]
+pub async fn http_delete_backup(state: State<'_, AppState>, name: String) -> Result<(), String> {
+    let cfg = http_cfg_from_state(&state)?;
+    HttpSyncEngine::delete_backup(&cfg, &name).await
 }
 
 // ==================== 冲突 ====================

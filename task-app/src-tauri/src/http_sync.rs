@@ -28,6 +28,13 @@ pub struct HttpSyncResult {
     pub conflicts: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupInfo {
+    pub name: String,
+    pub size: i64,
+    pub created_at: String,
+}
+
 #[derive(Clone)]
 pub struct HttpSyncEngine {
     pub store: Arc<Mutex<Store>>,
@@ -275,6 +282,47 @@ impl HttpSyncEngine {
         };
 
         Ok(HttpSyncResult { applied: pushed, pulled, server_rev: next_rev, conflicts })
+    }
+
+    pub async fn list_backups(cfg: &HttpSyncConfig) -> Result<Vec<BackupInfo>, String> {
+        let resp = Self::client(cfg)?
+            .get(Self::url(cfg, "v1/backups"))
+            .header("Authorization", format!("Bearer {}", cfg.token))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("获取备份列表返回 {}", resp.status()));
+        }
+        let data: Value = resp.json().await.map_err(|e| e.to_string())?;
+        let backups = data.get("backups").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        serde_json::from_value(Value::Array(backups)).map_err(|e| e.to_string())
+    }
+
+    pub async fn create_backup(cfg: &HttpSyncConfig) -> Result<BackupInfo, String> {
+        let resp = Self::client(cfg)?
+            .post(Self::url(cfg, "v1/backups"))
+            .header("Authorization", format!("Bearer {}", cfg.token))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("立即备份返回 {}", resp.status()));
+        }
+        resp.json::<BackupInfo>().await.map_err(|e| e.to_string())
+    }
+
+    pub async fn delete_backup(cfg: &HttpSyncConfig, name: &str) -> Result<(), String> {
+        let resp = Self::client(cfg)?
+            .delete(Self::url(cfg, &format!("v1/backups/{}", name)))
+            .header("Authorization", format!("Bearer {}", cfg.token))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("删除备份返回 {}", resp.status()));
+        }
+        Ok(())
     }
 }
 

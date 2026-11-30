@@ -10,6 +10,7 @@ import '../../data/local_store.dart';
 import '../../data/sync_engine.dart';
 import '../../domain/models.dart';
 import '../../state/app_state.dart';
+import '../widgets/common.dart';
 
 // 密码 key 统一在 state/app_state.dart 定义
 
@@ -39,6 +40,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   String _dndEnd = '08:00';
   String _theme = 'system';
   bool _loaded = false;
+  List<BackupInfo> _backups = [];
+  bool _backupLoading = false;
 
   @override
   void initState() {
@@ -206,6 +209,80 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 
   LocalStore _refStore() => ref.read(storeProvider);
 
+  /// 构造已配置的 HTTP transport；未配置时提示并返回 null。
+  HttpSyncTransport? _httpTransportOrNull() {
+    if (_httpUrl.text.trim().isEmpty || _httpToken.text.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('请填写服务地址和 token')));
+      return null;
+    }
+    return HttpSyncTransport(_refStore(), HttpSyncConfig(
+      baseUrl: _httpUrl.text.trim(),
+      token: _httpToken.text,
+      insecure: _httpInsecure,
+    ));
+  }
+
+  Future<void> _refreshBackups() async {
+    final transport = _httpTransportOrNull();
+    if (transport == null) return;
+    setState(() => _backupLoading = true);
+    try {
+      final list = await transport.listBackups();
+      if (mounted) setState(() => _backups = list);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('加载备份失败：$e')));
+      }
+    } finally {
+      transport.close();
+      if (mounted) setState(() => _backupLoading = false);
+    }
+  }
+
+  Future<void> _createBackup() async {
+    final transport = _httpTransportOrNull();
+    if (transport == null) return;
+    try {
+      final info = await transport.createBackup();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('已备份：${info.name}')));
+      }
+      await _refreshBackups();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('备份失败：$e')));
+      }
+    } finally {
+      transport.close();
+    }
+  }
+
+  Future<void> _deleteBackup(String name) async {
+    final ok = await confirmAction(context, '删除备份', '确定删除 $name？此操作不可恢复。');
+    if (!ok) return;
+    final transport = _httpTransportOrNull();
+    if (transport == null) return;
+    try {
+      await transport.deleteBackup(name);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('已删除：$name')));
+      }
+      await _refreshBackups();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('删除失败：$e')));
+      }
+    } finally {
+      transport.close();
+    }
+  }
+
   Future<String> _testConnection(WebdavConfig cfg) async {
     // 直接实例化客户端做连接测试，不写本地库
     final client = WebdavClient(cfg);
@@ -289,6 +366,54 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             const SizedBox(height: 6),
             Text('首次接入点「拉取全量」从服务端重建本地缓存；日常同步会自动增量推拉。',
                 style: Theme.of(context).textTheme.bodySmall),
+            const SizedBox(height: 16),
+            Text('备份管理（服务端）',
+                style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 6),
+            Text('服务端每天自动备份一次，仅保留最近 30 天。',
+                style: Theme.of(context).textTheme.bodySmall),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                OutlinedButton.icon(
+                  onPressed: _backupLoading ? null : _refreshBackups,
+                  icon: const Icon(Icons.refresh),
+                  label: const Text('刷新列表'),
+                ),
+                const SizedBox(width: 8),
+                OutlinedButton.icon(
+                  onPressed: _backupLoading ? null : _createBackup,
+                  icon: const Icon(Icons.backup),
+                  label: const Text('立即备份'),
+                ),
+              ],
+            ),
+            if (_backupLoading)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 12),
+                child: Center(child: CircularProgressIndicator()),
+              )
+            else if (_backups.isEmpty)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: Text('暂无备份（点「刷新列表」查看）',
+                    style: Theme.of(context).textTheme.bodySmall),
+              )
+            else
+              ..._backups.map((b) => Card(
+                    child: ListTile(
+                      leading: const Icon(Icons.storage_outlined),
+                      title: Text(b.name,
+                          style: const TextStyle(fontFamily: 'monospace')),
+                      subtitle: Text('${(b.size / 1024).toStringAsFixed(1)} KB · '
+                          '${b.createdAt.length >= 19 ? b.createdAt.substring(0, 19).replaceAll('T', ' ') : b.createdAt}'),
+                      trailing: IconButton(
+                        icon: const Icon(Icons.delete_outline, color: Colors.red),
+                        tooltip: '删除备份',
+                        onPressed: _backupLoading ? null : () => _deleteBackup(b.name),
+                      ),
+                    ),
+                  )),
           ],
           const Divider(height: 32),
           Text('WebDAV（legacy，仅当上方选择 WebDAV 时生效）',

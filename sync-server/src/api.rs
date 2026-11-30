@@ -6,16 +6,17 @@ use std::convert::Infallible;
 use axum::{
     Json, Router,
     response::sse::{Event, KeepAlive, Sse},
-    extract::{Query, State},
+    extract::{Query, State, Path},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, delete},
 };
 use serde::Deserialize;
 use tokio::sync::broadcast;
 use futures::Stream;
 
+use crate::backup::BackupManager;
 use crate::models::*;
 use crate::store::Store;
 
@@ -25,12 +26,14 @@ pub struct AppState {
     pub token: String,
     /// 变更广播（SSE）。每条成功写入的变更发一个 rev 事件。
     pub event_tx: broadcast::Sender<i64>,
+    /// 数据库备份管理器
+    pub backup: Arc<BackupManager>,
 }
 
 impl AppState {
-    pub fn new(store: Arc<Mutex<Store>>, token: String) -> Self {
+    pub fn new(store: Arc<Mutex<Store>>, token: String, backup: Arc<BackupManager>) -> Self {
         let (event_tx, _) = broadcast::channel(256);
-        Self { store, token, event_tx }
+        Self { store, token, event_tx, backup }
     }
 
     /// 广播新 rev（订阅者数量超过容量时忽略即可）。
@@ -55,6 +58,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/sync", get(pull_handler).post(push_handler))
         .route("/v1/import", post(import_handler))
         .route("/v1/events", get(events_handler))
+        .route("/v1/backups", get(list_backups_handler).post(create_backup_handler))
+        .route("/v1/backups/{name}", delete(delete_backup_handler))
         .layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
 
     Router::new()
@@ -185,6 +190,27 @@ async fn events_handler(
         }
     };
     Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+/// 列出备份
+async fn list_backups_handler(State(state): State<AppState>) -> Result<Json<BackupListResponse>, ApiError> {
+    let backups = state.backup.list_backups()?;
+    Ok(Json(BackupListResponse { backups }))
+}
+
+/// 手动立即备份（同一天已有则直接返回已有备份）
+async fn create_backup_handler(State(state): State<AppState>) -> Result<Json<BackupInfo>, ApiError> {
+    let info = state.backup.create_backup(&state.store)?;
+    Ok(Json(info))
+}
+
+/// 删除指定备份（严格校验文件名，防目录穿越）
+async fn delete_backup_handler(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<DeleteBackupResponse>, ApiError> {
+    state.backup.delete_backup(&name)?;
+    Ok(Json(DeleteBackupResponse { deleted: name }))
 }
 
 /// 统一错误转 500。
