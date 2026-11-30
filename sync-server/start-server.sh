@@ -18,4 +18,4 @@ fi
 
 echo "[启动] 任务通 Sync Server（${SYNC_LISTEN:-0.0.0.0:8787}）"
 echo "[提示] 正式部署请设置 SYNC_TLS_CERT / SYNC_TLS_KEY 启用 HTTPS"
-exec "$BIN"
+exec "$BIN" --listen 127.0.0.1:38787

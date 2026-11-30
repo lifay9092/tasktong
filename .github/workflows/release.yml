@@ -57,6 +57,43 @@ jobs:
           # 只构建 NSIS，updater 行为确定；MSI 可另行手动构建
           args: --bundles nsis
 
+      - name: 打包 Windows 便携版 zip
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $zip = "任务通_${env:TAG}_x64_portable.zip"
+          $stage = "portable-stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          # Tauri 构建产物：主 exe 与同目录运行所需的 dll
+          Copy-Item "task-app/src-tauri/target/release/task-app.exe" -Destination $stage
+          Get-ChildItem "task-app/src-tauri/target/release" -Filter "*.dll" | Copy-Item -Destination $stage -ErrorAction SilentlyContinue
+          # 用户说明文件
+          @"
+          任务通 便携版 $env:TAG
+
+          1. 解压本 zip 到任意目录
+          2. 双击 task-app.exe 运行
+          3. 首次运行会自动创建本地数据目录
+
+          提示：便携版不会创建开始菜单快捷方式；如需自动更新，请使用安装包。
+          "@ | Out-File -FilePath "$stage/使用说明.txt" -Encoding utf8
+          Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  $zip" | Out-File -FilePath "$zip.sha256" -Encoding utf8
+          Write-Host "打包完成：$zip"
+          Get-Item $zip, "$zip.sha256" | Select-Object Name, Length
+
+      - name: 上传 Windows 便携版到 Release
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: |
+            任务通_*_portable.zip
+            任务通_*_portable.zip.sha256
+
   # ---- 2. APP：签名 APK 追加到同一 Release ----
   mobile:
     needs: desktop
