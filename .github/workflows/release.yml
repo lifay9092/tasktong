@@ -117,10 +117,11 @@ jobs:
             task-app-mobile/build/app/outputs/flutter-apk/tasktong-apk-*.apk
             task-app-mobile/build/app/outputs/flutter-apk/tasktong-apk-*.apk.sha256
 
-  # ---- 3. 服务端：打包 zip 追加到同一 Release ----
+  # ---- 3. 服务端：Linux x86_64 打包追加到同一 Release ----
+  # 固定 ubuntu-22.04（glibc 2.35）以获得最大兼容性：产物可在 24.04/22.04 等 glibc>=2.35 的机器上运行
   server:
     needs: desktop
-    runs-on: windows-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
 
@@ -134,15 +135,15 @@ jobs:
         run: cargo build --release
         working-directory: sync-server
 
-      - name: 打包并计算 sha256
-        shell: pwsh
+      - name: 打包 tar.gz 并计算 sha256
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          $zip = "sync-server-${env:TAG}-win-x86_64.zip"
-          Compress-Archive -Path sync-server/target/release/sync-server.exe -DestinationPath $zip
-          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-          "$hash  $zip" | Out-File -FilePath "$zip.sha256" -Encoding utf8
+          TGZ="sync-server-${TAG}-linux-x86_64.tar.gz"
+          tar -czf "$TGZ" -C sync-server/target/release sync-server
+          sha256sum "$TGZ" > "$TGZ.sha256"
+          echo "打包完成：$TGZ"
+          ls -lh "$TGZ" "$TGZ.sha256"
 
       - name: 上传服务端包到 Release
         uses: softprops/action-gh-release@v2
@@ -151,5 +152,5 @@ jobs:
         with:
           tag_name: ${{ github.ref_name }}
           files: |
-            sync-server-*-win-x86_64.zip
-            sync-server-*-win-x86_64.zip.sha256
+            sync-server-*-linux-x86_64.tar.gz
+            sync-server-*-linux-x86_64.tar.gz.sha256

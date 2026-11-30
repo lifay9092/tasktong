@@ -2,11 +2,22 @@
 
 单权威数据源服务（Rust + Axum + SQLite）。桌面端 / APP 端本地 SQLite 仅作离线缓存，所有数据从本服务推拉。
 
-## 构建
+## 构建与发布
+
+官方发布产物为 **Linux x86_64**（Ubuntu 20.04+ / 内核 6.8 验证），从 GitHub Releases 下载：
+
+```bash
+# 下载 sync-server-<版本>-linux-x86_64.tar.gz 后解压
+tar -xzf sync-server-v0.2.0-linux-x86_64.tar.gz
+chmod +x sync-server
+./sync-server --version
+```
+
+本地源码构建（需要 Rust）：
 
 ```bash
 cargo build --release
-# 产物 target/release/sync-server.exe
+# 产物 target/release/sync-server
 ```
 
 ## 运行
