@@ -759,7 +759,11 @@ function fmtBytes(n: number): string {
 
 // ---------- 自动更新 ----------
 const appVersion = ref('')
-const updateAvailable = ref<Update | null>(null)
+// 注意：Update 实例继承 Resource，rid 用 WeakMap 存放。
+// 绝不能放进 ref/reactive（Proxy 会导致读 rid 失败："Cannot read private member"），
+// 用普通变量持有实例，只把可序列化的展示数据放进 ref 驱动 UI。
+let pendingUpdate: Update | null = null
+const updateInfo = ref<{ version: string; date?: string; body?: string } | null>(null)
 const updateBusy = ref(false)
 const updateMsg = ref('')
 const downloadTotal = ref(0)
@@ -778,11 +782,13 @@ async function doCheckUpdate(silent = false) {
   if (!silent) updateMsg.value = '正在检查更新…'
   try {
     const update = await checkUpdater()
-    updateAvailable.value = update
+    pendingUpdate = update
     if (update) {
+      updateInfo.value = { version: update.version, date: update.date, body: update.body }
       updateMsg.value = `发现新版本 v${update.version}`
-    } else if (!silent) {
-      updateMsg.value = `已是最新版本（v${appVersion.value}）`
+    } else {
+      updateInfo.value = null
+      if (!silent) updateMsg.value = `已是最新版本（v${appVersion.value}）`
     }
   } catch (e) {
     updateMsg.value = `检查更新失败：${e instanceof Error ? e.message : e}`
@@ -792,7 +798,7 @@ async function doCheckUpdate(silent = false) {
 }
 
 async function doInstallUpdate() {
-  const update = updateAvailable.value
+  const update = pendingUpdate
   if (!update || updateBusy.value) return
   updateBusy.value = true
   updateMsg.value = '正在下载更新…'
@@ -1249,13 +1255,13 @@ function toggleOffset(m: number) {
         <section>
           <h4>关于与更新</h4>
           <div class="field-hint">当前版本：v{{ appVersion || '读取中…' }}</div>
-          <div v-if="updateAvailable" class="update-found">
-            发现新版本 v{{ updateAvailable.version }}<span v-if="updateAvailable.date"> · {{ updateAvailable.date }}</span>
-            <div v-if="updateAvailable.body" class="update-notes">{{ updateAvailable.body }}</div>
+          <div v-if="updateInfo" class="update-found">
+            发现新版本 v{{ updateInfo.version }}<span v-if="updateInfo.date"> · {{ updateInfo.date }}</span>
+            <div v-if="updateInfo.body" class="update-notes">{{ updateInfo.body }}</div>
           </div>
           <div class="row">
             <button :disabled="updateBusy" @click="doCheckUpdate(false)">检查更新</button>
-            <button v-if="updateAvailable" class="primary" :disabled="updateBusy" @click="doInstallUpdate">
+            <button v-if="updateInfo" class="primary" :disabled="updateBusy" @click="doInstallUpdate">
               下载并安装
             </button>
           </div>
