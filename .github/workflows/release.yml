@@ -33,6 +33,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: CI 使用官方 crates.io（移除项目级 rsproxy 镜像，海外 runner 访问该镜像不稳定）
+        shell: bash
         run: rm -f task-app/src-tauri/.cargo/config.toml
 
       - uses: Swatinem/rust-cache@v2
