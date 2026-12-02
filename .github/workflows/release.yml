@@ -61,6 +61,23 @@ jobs:
           # 只构建 NSIS，updater 行为确定；MSI 可另行手动构建
           args: --bundles nsis
 
+      # tauri-action 生成的 latest.json 可能把 url 写成 GitHub API asset 端点
+      # （api.github.com/.../releases/assets/<id>），该端点返回 JSON 而非安装包，
+      # updater 下载会 403/校验失败。这里统一改写为 browser_download_url。
+      - name: 修正 latest.json 下载地址
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: bash ./scripts/fix-latest-json.sh "$TAG"
+
+      - name: 校验 latest.json 下载地址
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: bash ./scripts/verify-latest-json.sh "$TAG"
+
       - name: 打包 Windows 便携版 zip
         shell: pwsh
         env:
