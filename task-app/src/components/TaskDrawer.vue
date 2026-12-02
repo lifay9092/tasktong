@@ -96,6 +96,18 @@ function setRemind(key: string) {
   else save({ remind_enabled: true, remind_before: Number(key) }, true)
 }
 
+// 重复规则（完成时自动生成下一周期实例）
+const recurrenceOptions = [
+  { value: 'daily', label: '每天' },
+  { value: 'weekly', label: '每周' },
+  { value: 'monthly', label: '每月' },
+  { value: 'yearly', label: '每年' },
+] as const
+
+function setRecurrence(key: string) {
+  save({ recurrence: (key || null) as Task['recurrence'] }, true)
+}
+
 // ---------- 到期时间（兼容 HH:mm 与 HH:mm:ss） ----------
 const dueTimeValue = computed(() => {
   const t = draft.value.due_time
@@ -302,6 +314,14 @@ function doRemove() {
             <option value="1440">提前 1 天</option>
           </select>
         </label>
+
+        <label>重复
+          <select :value="draft.recurrence ?? ''" @change="setRecurrence(($event.target as HTMLSelectElement).value)">
+            <option value="">不重复</option>
+            <option v-for="r in recurrenceOptions" :key="r.value" :value="r.value">{{ r.label }}</option>
+          </select>
+        </label>
+        <div v-if="draft.recurrence" class="recurrence-hint">完成后自动生成下一周期实例（需先设置到期日期）</div>
 
         <!-- 描述 -->
         <label class="block">描述
@@ -511,6 +531,12 @@ textarea {
   font-size: 12px;
   color: var(--text-dim);
   padding: 6px 2px;
+}
+
+.recurrence-hint {
+  font-size: 12px;
+  color: var(--text-dim);
+  margin: -4px 0 8px;
 }
 
 .attach,

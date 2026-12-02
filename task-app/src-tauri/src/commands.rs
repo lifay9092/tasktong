@@ -83,9 +83,39 @@ pub fn get_counts(state: State<'_, AppState>) -> R<(i64, i64, i64)> {
 #[tauri::command]
 pub fn upsert_task(state: State<'_, AppState>, task: Task) -> R<Task> {
     let store = state.store.lock().unwrap();
-    match store.upsert_task(task) {
-        Ok(v) => ok(v),
-        Err(e) => Ok(ApiResponse::err(e)),
+    // 记录改前状态：重复任务"非 done → done"时需生成下一周期实例
+    let prev_status = store.get_task(&task.id).ok().flatten().map(|t| t.status);
+    let saved = match store.upsert_task(task) {
+        Ok(v) => v,
+        Err(e) => return Ok(ApiResponse::err(e)),
+    };
+    if let Some(prev) = prev_status {
+        if prev != TaskStatus::Done && saved.status == TaskStatus::Done {
+            spawn_next_occurrence(&store, &saved);
+        }
+    }
+    ok(saved)
+}
+
+/// 重复任务完成时生成下一周期实例。
+/// 若已存在同名同规则、到期日相同的未完成实例（如撤销后重新完成），则跳过避免重复。
+fn spawn_next_occurrence(store: &Store, done: &Task) {
+    let Some(next) = crate::models::next_occurrence_task(done, chrono::Local::now().naive_local())
+    else {
+        return;
+    };
+    let exists = store.list_tasks().unwrap_or_default().iter().any(|t| {
+        !t.deleted
+            && t.status != TaskStatus::Done
+            && t.name == done.name
+            && t.recurrence == done.recurrence
+            && t.due_date == next.due_date
+    });
+    if exists {
+        return;
+    }
+    if let Err(e) = store.upsert_task(next) {
+        eprintln!("生成重复任务下一实例失败: {e}");
     }
 }
 
@@ -247,6 +277,7 @@ pub fn create_task_from_template(
         due_time: None,
         remind_before: tpl.remind_before,
         remind_enabled: tpl.remind_enabled,
+        recurrence: None,
         subtasks,
         status: TaskStatus::Todo,
         tags: tpl.tags.clone(),

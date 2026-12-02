@@ -53,6 +53,8 @@ export interface Task {
   due_time?: string | null
   remind_before?: number | null
   remind_enabled?: boolean
+  /** 重复规则：不传/null = 不重复；daily | weekly | monthly | yearly（完成时生成下一周期实例） */
+  recurrence?: 'daily' | 'weekly' | 'monthly' | 'yearly' | null
   subtasks?: Subtask[]
   status?: TaskStatus
   tags?: string[]

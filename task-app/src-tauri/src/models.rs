@@ -174,6 +174,10 @@ pub struct Task {
     pub remind_before: Option<i64>,
     #[serde(default)]
     pub remind_enabled: bool,
+    /// 重复规则：None = 不重复；"daily" | "weekly" | "monthly" | "yearly"。
+    /// 完成时自动生成下一周期的实例（见 commands.rs 的 upsert_task）
+    #[serde(default)]
+    pub recurrence: Option<String>,
     #[serde(default)]
     pub subtasks: Vec<Subtask>,
     #[serde(default)]
@@ -437,6 +441,120 @@ impl<T> ApiResponse<T> {
     }
 }
 
+// ============ 重复规则 ============
+
+/// 重复任务完成时，计算下一周期的到期日（YYYY-MM-DD）。
+/// 从 `base`（当前到期日）起逐周期推进，直到晚于 `now`（补签时跳过错过的周期）。
+/// monthly/yearly 固定原始"日"推进：1 月 31 日 → 2 月 28/29 日 → 3 月 31 日（各月按月末截断）。
+/// 返回 None 表示无到期日或规则未知。
+pub fn next_due_date(
+    due_date: &str,
+    recurrence: &str,
+    now: chrono::NaiveDate,
+) -> Option<String> {
+    use chrono::Datelike;
+
+    let mut cur = chrono::NaiveDate::parse_from_str(due_date, "%Y-%m-%d").ok()?;
+    let fmt = |d: chrono::NaiveDate| d.format("%Y-%m-%d").to_string();
+
+    // 最多推进 1000 个周期，防止异常数据死循环
+    match recurrence {
+        "daily" => {
+            for _ in 0..1000 {
+                cur = cur.checked_add_days(chrono::Days::new(1))?;
+                if cur > now {
+                    return Some(fmt(cur));
+                }
+            }
+        }
+        "weekly" => {
+            for _ in 0..1000 {
+                cur = cur.checked_add_days(chrono::Days::new(7))?;
+                if cur > now {
+                    return Some(fmt(cur));
+                }
+            }
+        }
+        "monthly" => {
+            let orig_day = cur.day();
+            for _ in 0..1000 {
+                let (y, m) = (cur.year(), cur.month());
+                let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+                let last = days_in_month(ny, nm);
+                cur = chrono::NaiveDate::from_ymd_opt(ny, nm, orig_day.min(last))?;
+                if cur > now {
+                    return Some(fmt(cur));
+                }
+            }
+        }
+        "yearly" => {
+            let (orig_month, orig_day) = (cur.month(), cur.day());
+            for _ in 0..1000 {
+                let ny = cur.year() + 1;
+                let last = days_in_month(ny, orig_month);
+                cur = chrono::NaiveDate::from_ymd_opt(ny, orig_month, orig_day.min(last))?;
+                if cur > now {
+                    return Some(fmt(cur));
+                }
+            }
+        }
+        _ => return None, // 未知规则不滚动（前向兼容）
+    }
+    None
+}
+
+/// 某年某月的天数
+fn days_in_month(y: i32, m: u32) -> u32 {
+    use chrono::{Datelike, Duration};
+    let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+    let first_next = chrono::NaiveDate::from_ymd_opt(ny, nm, 1).unwrap();
+    (first_next - Duration::days(1)).day0() + 1
+}
+
+/// 由已完成的重复任务生成下一实例：保留内容、重置状态/子任务/完成时间。
+/// 无重复规则或无到期日时返回 None。
+pub fn next_occurrence_task(prev: &Task, now: chrono::NaiveDateTime) -> Option<Task> {
+    let recurrence = prev.recurrence.as_deref()?;
+    let due = prev.due_date.as_deref()?;
+    let today = now.date();
+    let next_due = next_due_date(due, recurrence, today)?;
+
+    let subtasks = prev
+        .subtasks
+        .iter()
+        .map(|s| Subtask {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: s.name.clone(),
+            done: false,
+            sort_order: s.sort_order,
+            task_id: s.task_id.clone(),
+        })
+        .collect();
+
+    Some(Task {
+        id: uuid::Uuid::new_v4().to_string(),
+        name: prev.name.clone(),
+        description: prev.description.clone(),
+        attachments: prev.attachments.clone(),
+        directory_id: prev.directory_id.clone(),
+        category_id: prev.category_id.clone(),
+        priority: prev.priority.clone(),
+        due_date: Some(next_due),
+        due_time: prev.due_time.clone(),
+        remind_before: prev.remind_before,
+        remind_enabled: prev.remind_enabled,
+        recurrence: prev.recurrence.clone(),
+        subtasks,
+        status: TaskStatus::Todo,
+        tags: prev.tags.clone(),
+        sort_order: prev.sort_order,
+        completed_at: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+        deleted: false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,6 +567,70 @@ mod tests {
         assert_eq!(task.name, "买牛奶");
         assert_eq!(task.id, "");
         assert_eq!(task.status, TaskStatus::Todo);
+    }
+
+    use chrono::NaiveDate;
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn next_due_daily_weekly() {
+        let now = d(2026, 12, 2);
+        assert_eq!(next_due_date("2026-12-01", "daily", now).unwrap(), "2026-12-03");
+        assert_eq!(next_due_date("2026-12-01", "weekly", now).unwrap(), "2026-12-08");
+    }
+
+    #[test]
+    fn next_due_monthly_clamps_and_yearly() {
+        let now = d(2026, 12, 2);
+        // 1 月 31 日 → 2 月末（月末截断）
+        assert_eq!(next_due_date("2026-01-31", "monthly", now).unwrap(), "2026-12-31");
+        assert_eq!(next_due_date("2026-01-31", "yearly", now).unwrap(), "2027-01-31");
+    }
+
+    #[test]
+    fn next_due_skips_missed_periods() {
+        // 到期日已过去 5 天，daily 应推进到"未来"的第一天
+        assert_eq!(next_due_date("2026-11-20", "daily", d(2026, 11, 25)).unwrap(), "2026-11-26");
+        // 月重复、已过期 2 个周期 → 推进到下月
+        assert_eq!(next_due_date("2026-08-10", "monthly", d(2026, 11, 25)).unwrap(), "2026-12-10");
+    }
+
+    #[test]
+    fn next_due_unknown_rule_or_bad_date() {
+        assert!(next_due_date("2026-12-01", "biweekly", d(2026, 12, 2)).is_none());
+        assert!(next_due_date("not-a-date", "daily", d(2026, 12, 2)).is_none());
+    }
+
+    #[test]
+    fn next_occurrence_copies_and_resets() {
+        use chrono::NaiveDateTime;
+        let mut prev: Task = serde_json::from_str(
+            r#"{"id":"t1","name":"交房租","recurrence":"monthly","due_date":"2026-11-01",
+                "due_time":"09:00","remind_enabled":true,"remind_before":60,
+                "subtasks":[{"id":"s1","name":"转账","done":true}]}"#,
+        )
+        .unwrap();
+        prev.status = TaskStatus::Done;
+        prev.completed_at = Some("2026-11-01T09:05:00Z".into());
+
+        let next = next_occurrence_task(&prev, NaiveDateTime::new(d(2026, 11, 5), chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap())).unwrap();
+        assert_ne!(next.id, prev.id);
+        assert_eq!(next.name, "交房租");
+        assert_eq!(next.due_date.unwrap(), "2026-12-01");
+        assert_eq!(next.due_time.as_deref(), Some("09:00"));
+        assert_eq!(next.remind_before, Some(60));
+        assert_eq!(next.status, TaskStatus::Todo);
+        assert!(next.completed_at.is_none());
+        assert_eq!(next.subtasks.len(), 1);
+        assert!(!next.subtasks[0].done);
+        assert_ne!(next.subtasks[0].id, "s1");
+        assert_eq!(next.recurrence.as_deref(), Some("monthly"));
+        // 无重复规则 / 无到期日 → 不生成
+        let mut no_rec = prev.clone();
+        no_rec.recurrence = None;
+        assert!(next_occurrence_task(&no_rec, chrono::Local::now().naive_local()).is_none());
     }
 
     /// 目录树"新建目录"只传 name + parent_id
@@ -489,6 +671,7 @@ mod tests {
             due_time: Some("18:00".into()),
             remind_before: Some(30),
             remind_enabled: true,
+            recurrence: None,
             subtasks: vec![Subtask { id: "s1".into(), name: "收集数据".into(), done: false, sort_order: 0, task_id: None }],
             status: TaskStatus::Doing,
             tags: vec!["紧急".into()],

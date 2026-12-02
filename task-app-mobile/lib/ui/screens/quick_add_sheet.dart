@@ -26,6 +26,7 @@ class _QuickAddSheetState extends ConsumerState<QuickAddSheet> {
   TimeOfDay? _dueTime;
   int? _remindBefore;
   bool _remindEnabled = false;
+  String? _recurrence;
 
   @override
   void dispose() {
@@ -56,12 +57,14 @@ class _QuickAddSheetState extends ConsumerState<QuickAddSheet> {
           dueTime: time,
           remindEnabled: _remindEnabled,
           remindBefore: _remindBefore,
+          recurrence: _recurrence,
         ));
     _name.clear();
     _desc.clear();
     setState(() {
       _dueDate = null;
       _dueTime = null;
+      _recurrence = null;
     });
     if (close && mounted) Navigator.pop(context);
   }
@@ -212,6 +215,34 @@ class _QuickAddSheetState extends ConsumerState<QuickAddSheet> {
                       ],
                       onChanged: (v) => setState(() => _remindBefore = v),
                     ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    const Icon(Icons.repeat, size: 20),
+                    const SizedBox(width: 8),
+                    const Text('重复'),
+                    const SizedBox(width: 12),
+                    DropdownButton<String?>(
+                      value: _recurrence,
+                      hint: const Text('不重复'),
+                      items: const [
+                        DropdownMenuItem(value: null, child: Text('不重复')),
+                        DropdownMenuItem(value: 'daily', child: Text('每天')),
+                        DropdownMenuItem(value: 'weekly', child: Text('每周')),
+                        DropdownMenuItem(value: 'monthly', child: Text('每月')),
+                        DropdownMenuItem(value: 'yearly', child: Text('每年')),
+                      ],
+                      onChanged: (v) => setState(() => _recurrence = v),
+                    ),
+                    if (_dueDate == null && _recurrence != null) ...[
+                      const SizedBox(width: 8),
+                      const Flexible(
+                        child: Text('需先设到期日期才会滚动',
+                            style: TextStyle(fontSize: 11, color: Colors.grey)),
+                      ),
+                    ],
                   ],
                 ),
               ],

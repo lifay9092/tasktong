@@ -43,6 +43,17 @@ function shortTime(t: string): string {
   return t.slice(0, 5)
 }
 
+const RECURRENCE_LABELS: Record<string, string> = {
+  daily: '每天',
+  weekly: '每周',
+  monthly: '每月',
+  yearly: '每年',
+}
+
+function recurrenceText(t: Task): string {
+  return RECURRENCE_LABELS[t.recurrence ?? ''] ?? '重复'
+}
+
 /** 计算下一次提醒时间点 */
 function nextRemindAt(t: Task): Date | null {
   if (!t.remind_enabled || !t.due_date) return null
@@ -190,6 +201,7 @@ function onDrop() {
             ☑ {{ t.subtasks.filter((s) => s.done).length }}/{{ t.subtasks.length }}
           </span>
           <span v-if="remindText(t)" class="remind">⏰ {{ remindText(t) }}</span>
+          <span v-if="t.recurrence" class="recurrence" :title="recurrenceText(t)">🔁 {{ recurrenceText(t) }}</span>
           <span v-if="t.description" class="desc" :title="t.description">📝</span>
         </div>
       </div>
@@ -312,6 +324,10 @@ function onDrop() {
 
 .remind {
   color: var(--accent);
+}
+
+.recurrence {
+  color: var(--text-dim);
 }
 
 .main {

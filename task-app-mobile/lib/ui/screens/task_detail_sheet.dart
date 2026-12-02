@@ -180,6 +180,27 @@ class _TaskDetailSheetState extends ConsumerState<TaskDetailSheet> {
                     : '提前 ${_task.remindBefore} 分钟'),
                 onChanged: (v) => setState(() => _task = _task.copyWith(remindEnabled: v)),
               ),
+              ListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.repeat),
+                title: const Text('重复'),
+                trailing: DropdownButton<String?>(
+                  value: _task.recurrence,
+                  hint: const Text('不重复'),
+                  items: const [
+                    DropdownMenuItem<String?>(value: null, child: Text('不重复')),
+                    DropdownMenuItem<String?>(value: 'daily', child: Text('每天')),
+                    DropdownMenuItem<String?>(value: 'weekly', child: Text('每周')),
+                    DropdownMenuItem<String?>(value: 'monthly', child: Text('每月')),
+                    DropdownMenuItem<String?>(value: 'yearly', child: Text('每年')),
+                  ],
+                  onChanged: (v) => setState(() => _task = _task.copyWith(recurrence: v)),
+                ),
+                subtitle: _task.recurrence == null
+                    ? null
+                    : const Text('完成后自动生成下一周期实例（需先设置到期日期）'),
+              ),
               const SizedBox(height: 8),
               Text('子任务 (${_task.subtasks.length})',
                   style: Theme.of(context).textTheme.titleSmall),

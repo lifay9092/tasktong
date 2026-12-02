@@ -272,6 +272,10 @@ class _TaskTile extends ConsumerWidget {
             ],
             Text(subtitle,
                 style: TextStyle(color: overdue ? Colors.red : null)),
+            if (task.recurrence != null) ...[
+              const SizedBox(width: 8),
+              Icon(Icons.repeat, size: 13, color: Theme.of(context).colorScheme.outline),
+            ],
             const Spacer(),
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),

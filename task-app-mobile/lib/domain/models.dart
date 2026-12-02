@@ -4,6 +4,8 @@ library;
 
 import 'dart:convert';
 
+import 'package:uuid/uuid.dart';
+
 /// RFC3339 UTC 时间戳，输出与 chrono::Utc::now().to_rfc3339() 兼容。
 String nowIso() => DateTime.now().toUtc().toIso8601String();
 
@@ -122,6 +124,8 @@ class Task {
   final String? dueTime;
   final int? remindBefore;
   final bool remindEnabled;
+  /// 重复规则：null = 不重复；daily | weekly | monthly | yearly（完成时生成下一周期实例）
+  final String? recurrence;
   final List<Subtask> subtasks;
   final String status;
   final List<String> tags;
@@ -143,6 +147,7 @@ class Task {
     this.dueTime,
     this.remindBefore,
     this.remindEnabled = false,
+    this.recurrence,
     this.subtasks = const [],
     this.status = 'todo',
     this.tags = const [],
@@ -165,6 +170,7 @@ class Task {
         dueTime: asString(j['due_time']),
         remindBefore: j['remind_before'] == null ? null : asInt(j['remind_before']),
         remindEnabled: asBool(j['remind_enabled']),
+        recurrence: asString(j['recurrence']),
         subtasks: asMapList(j['subtasks']).map(Subtask.fromJson).toList(),
         status: enumValue(j['status'], const ['todo', 'doing', 'done', 'expired'], 'todo'),
         tags: (j['tags'] as List?)?.map((e) => e.toString()).toList() ?? const [],
@@ -189,6 +195,7 @@ class Task {
         'due_time': dueTime,
         'remind_before': remindBefore,
         'remind_enabled': remindEnabled,
+        'recurrence': recurrence,
         'subtasks': subtasks.map((e) => e.toJson()).toList(),
         'status': status,
         'tags': tags,
@@ -232,6 +239,7 @@ class Task {
     Object? dueTime = _sentinel,
     Object? remindBefore = _sentinel,
     bool? remindEnabled,
+    Object? recurrence = _sentinel,
     List<Subtask>? subtasks,
     String? status,
     List<String>? tags,
@@ -258,6 +266,7 @@ class Task {
           ? this.remindBefore
           : (remindBefore == null ? null : asInt(remindBefore)),
       remindEnabled: remindEnabled ?? this.remindEnabled,
+      recurrence: identical(recurrence, _sentinel) ? this.recurrence : nullable(recurrence),
       subtasks: subtasks ?? this.subtasks,
       status: status ?? this.status,
       tags: tags ?? this.tags,
@@ -807,4 +816,93 @@ class SyncResult {
   });
 
   bool get ok => error == null;
+}
+
+// ============ 重复规则 ============
+// 与桌面端 task-app/src-tauri/src/models.rs 的同名逻辑保持一致。
+
+/// 重复任务完成时，计算下一周期的到期日（YYYY-MM-DD）。
+/// 从当前到期日起逐周期推进，直到晚于 [now]（补签时跳过错过的周期）。
+/// monthly/yearly 固定原始"日"推进：1月31 → 2月28/29 → 3月31（各月按月末截断）。
+/// 返回 null 表示日期非法或规则未知。
+String? nextDueDate(String dueDate, String recurrence, DateTime now) {
+  final DateTime? parsed = DateTime.tryParse(dueDate);
+  if (parsed == null) return null;
+  DateTime cur = parsed;
+  final today = DateTime(now.year, now.month, now.day);
+  final origDay = cur.day;
+  final origMonth = cur.month;
+  String fmt(DateTime d) =>
+      '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+
+  DateTime? step(DateTime c) {
+    switch (recurrence) {
+      case 'daily':
+        return c.add(const Duration(days: 1));
+      case 'weekly':
+        return c.add(const Duration(days: 7));
+      case 'monthly':
+        final ny = c.month == 12 ? c.year + 1 : c.year;
+        final nm = c.month == 12 ? 1 : c.month + 1;
+        return DateTime(ny, nm, origDay.clamp(1, _daysInMonth(ny, nm)));
+      case 'yearly':
+        final ny = c.year + 1;
+        return DateTime(ny, origMonth, origDay.clamp(1, _daysInMonth(ny, origMonth)));
+      default:
+        return null; // 未知规则不滚动（前向兼容）
+    }
+  }
+
+  // 最多推进 1000 个周期，防止异常数据死循环
+  for (var i = 0; i < 1000; i++) {
+    final n = step(cur);
+    if (n == null) return null;
+    cur = n;
+    if (cur.isAfter(today)) return fmt(cur);
+  }
+  return null;
+}
+
+/// 某年某月的天数
+int _daysInMonth(int y, int m) {
+  final firstNext = m == 12 ? DateTime(y + 1, 1, 1) : DateTime(y, m + 1, 1);
+  return firstNext.subtract(const Duration(days: 1)).day;
+}
+
+/// 由已完成的重复任务生成下一实例：保留内容、重置状态/子任务/完成时间。
+/// 无重复规则或无到期日时返回 null。
+Task? nextOccurrenceTask(Task prev, DateTime now) {
+  final recurrence = prev.recurrence;
+  final due = prev.dueDate;
+  if (recurrence == null || recurrence.isEmpty) return null;
+  if (due == null || due.isEmpty) return null;
+  final nextDue = nextDueDate(due, recurrence, now);
+  if (nextDue == null) return null;
+  const uuid = Uuid();
+  return Task(
+    id: uuid.v4(),
+    name: prev.name,
+    description: prev.description,
+    attachments: prev.attachments,
+    directoryId: prev.directoryId,
+    categoryId: prev.categoryId,
+    priority: prev.priority,
+    dueDate: nextDue,
+    dueTime: prev.dueTime,
+    remindBefore: prev.remindBefore,
+    remindEnabled: prev.remindEnabled,
+    recurrence: prev.recurrence,
+    subtasks: prev.subtasks
+        .map((s) => Subtask(
+              id: uuid.v4(),
+              name: s.name,
+              done: false,
+              sortOrder: s.sortOrder,
+              taskId: s.taskId,
+            ))
+        .toList(),
+    status: 'todo',
+    tags: prev.tags,
+    sortOrder: prev.sortOrder,
+  );
 }

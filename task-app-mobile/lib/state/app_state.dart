@@ -123,9 +123,30 @@ class AppActions {
   }
 
   Future<Task> saveTask(Task task) async {
+    // 记录改前状态：重复任务"非 done → done"时需生成下一周期实例
+    final prevStatus = task.id.isEmpty ? null : (await _store.getTask(task.id))?.status;
     final saved = await _store.saveTask(task);
+    if (prevStatus != null && prevStatus != 'done' && saved.status == 'done') {
+      await _spawnNextOccurrence(saved);
+    }
     _changed();
     return saved;
+  }
+
+  /// 重复任务完成时生成下一周期实例。
+  /// 若已存在同名同规则、到期日相同的未完成实例（如撤销后重新完成），则跳过避免重复。
+  Future<void> _spawnNextOccurrence(Task done) async {
+    final next = nextOccurrenceTask(done, DateTime.now());
+    if (next == null) return;
+    final tasks = await _store.listTasks();
+    final exists = tasks.any((t) =>
+        !t.deleted &&
+        t.status != 'done' &&
+        t.name == done.name &&
+        t.recurrence == done.recurrence &&
+        t.dueDate == next.dueDate);
+    if (exists) return;
+    await _store.saveTask(next);
   }
 
   Future<void> deleteTask(String id) async {

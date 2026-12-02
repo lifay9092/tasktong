@@ -40,6 +40,16 @@ const REMIND_OPTIONS = [
 ]
 const remind = ref('60')
 
+/** 重复选项：'' 表示不重复；完成时自动生成下一周期实例 */
+const RECURRENCE_OPTIONS = [
+  { value: '', label: '不重复' },
+  { value: 'daily', label: '每天' },
+  { value: 'weekly', label: '每周' },
+  { value: 'monthly', label: '每月' },
+  { value: 'yearly', label: '每年' },
+]
+const recurrence = ref('')
+
 /** 用户是否手动改过分类（改过就不再自动套默认值） */
 const catTouched = ref(false)
 
@@ -139,11 +149,13 @@ function submit() {
     status: 'todo',
     remind_enabled: remind.value !== 'off',
     remind_before: remind.value === 'off' ? null : Number(remind.value),
+    recurrence: (recurrence.value || null) as Task['recurrence'],
   })
   name.value = ''
   dueDate.value = ''
   dueTime.value = ''
   description.value = ''
+  recurrence.value = ''
   // 记住本次使用的分类，供下一条任务默认选中
   writeLastCategory(categoryId.value)
   // 保持展开状态与连续录入体验
@@ -212,6 +224,12 @@ function submit() {
         <span class="lab-row">提醒 <i v-if="!dueDate" class="opt">需先设到期日才会触发</i></span>
         <select v-model="remind">
           <option v-for="o in REMIND_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>
+        </select>
+      </label>
+      <label>
+        <span class="lab-row">重复 <i v-if="!dueDate" class="opt">需先设到期日</i></span>
+        <select v-model="recurrence">
+          <option v-for="o in RECURRENCE_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>
         </select>
       </label>
       <label class="full">
