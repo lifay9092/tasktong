@@ -13,8 +13,8 @@ REPO="${GITHUB_REPOSITORY:-lifay9092/tasktong}"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-# 读取 latest.json（release asset）
-curl -fsSL "https://github.com/${REPO}/releases/download/${TAG}/latest.json" -o "$TMP/latest.json"
+# 读取 latest.json（release asset），加随机参数避免 CDN 缓存
+curl -fsSL "https://github.com/${REPO}/releases/download/${TAG}/latest.json?fix=$(date +%s)" -o "$TMP/latest.json"
 
 # 找到 NSIS 安装包的 browser_download_url
 URL="$(gh release view "$TAG" --repo "$REPO" --json assets \

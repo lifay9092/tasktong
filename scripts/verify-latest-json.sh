@@ -7,7 +7,16 @@ REPO="${GITHUB_REPOSITORY:-lifay9092/tasktong}"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-curl -fsSL "https://github.com/${REPO}/releases/download/${TAG}/latest.json" -o "$TMP/latest.json"
+# 优先从 API 读取 asset 内容（避免 CDN 缓存），失败时回退到下载链接 + 随机参数
+REPO_API="${GITHUB_API_URL:-https://api.github.com}"
+ASSET_ID="$(gh release view "$TAG" --repo "$REPO" --json assets \
+  --jq '.assets[] | select(.name=="latest.json") | .id' | head -n 1)"
+if [[ -n "$ASSET_ID" ]] && gh api "repos/${REPO}/releases/assets/${ASSET_ID}" \
+    -H "Accept: application/octet-stream" -o "$TMP/latest.json" 2>/dev/null; then
+  :
+else
+  curl -fsSL "https://github.com/${REPO}/releases/download/${TAG}/latest.json?check=$(date +%s)" -o "$TMP/latest.json"
+fi
 
 python - "$TMP/latest.json" <<'PY'
 import json, sys
