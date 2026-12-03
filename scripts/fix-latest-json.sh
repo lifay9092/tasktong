@@ -35,10 +35,10 @@ for platform, info in data.get("platforms", {}).items():
 with open(path, "w", encoding="utf-8") as f:
     json.dump(data, f, ensure_ascii=False, indent=2)
     f.write("\n")
-print(f"已改写 {len(data.get('platforms', {}))} 个平台的下载地址")
+print(f"Rewrote {len(data.get('platforms', {}))} platform URLs")
 PY
 
-cat "$TMP/latest.json"
+# 不再 cat 中文 JSON：Windows runner 默认 cp1252 编码会抛 UnicodeEncodeError
 
 # 删除旧 asset 后重新上传同名文件（gh release upload --clobber 对同名 asset 有效）
 gh release upload "$TAG" "$TMP/latest.json#latest.json" --clobber --repo "$REPO"
