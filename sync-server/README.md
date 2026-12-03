@@ -32,6 +32,12 @@ SERVICE_NAME=tasktong ./check-update.sh --yes
 发现新版本后从 GitHub 下载对应 `sync-server-vX.Y.Z-linux-x86_64.tar.gz`，用随附 `.sha256` 校验，再原子替换二进制并备份旧版为 `sync-server.bak`。
 可用环境变量覆盖默认行为：`HEALTH_URL`、`INSTALL_DIR`、`SERVICE_NAME`、`REPO`。
 
+## 日志
+
+服务同时输出到控制台和 `logs/sync-server.<日期>.log`（按天轮转，目录为数据库文件所在目录下的 `logs/`）。
+日志包含每条 push/pull 的设备、变更数、成功/冲突数、耗时与冲突详情，便于追溯同步异常。
+用 `RUST_LOG=debug` 启动可看到更详细的 pull 日志。
+
 本地源码构建（需要 Rust）：
 
 ```bash

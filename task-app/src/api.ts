@@ -1,5 +1,6 @@
 // 统一封装 Tauri invoke，自动解包 ApiResponse
 import { invoke } from '@tauri-apps/api/core'
+import { logError } from './logger'
 import type {
   ApiResponse,
   AppSettings,
@@ -17,9 +18,19 @@ import type {
 } from './types'
 
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  const res = await invoke<ApiResponse<T>>(cmd, args)
-  if (!res.success) throw new Error(res.error ?? `${cmd} 失败`)
-  return res.data as T
+  try {
+    const res = await invoke<ApiResponse<T>>(cmd, args)
+    if (!res.success) {
+      logError('api', `${cmd} 返回错误: ${res.error ?? '未知错误'}`)
+      throw new Error(res.error ?? `${cmd} 失败`)
+    }
+    return res.data as T
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e)
+    // 避免重复记录：上面已记录 success=false 的错误
+    if (!msg.startsWith(`${cmd} 返回错误`)) logError('api', `${cmd} 调用异常: ${msg}`)
+    throw e
+  }
 }
 
 // ---- 读取 ----
@@ -83,3 +94,6 @@ export const unreadNotificationCount = () => call<number>('unread_notification_c
 export const markNotificationsRead = (ids: string[]) => call<null>('mark_notifications_read', { ids })
 export const markAllNotificationsRead = () => call<null>('mark_all_notifications_read')
 export const clearNotifications = () => call<null>('clear_notifications')
+
+// ---- 日志 ----
+export { getLogPath, readLogs } from './logger'

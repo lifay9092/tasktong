@@ -1,6 +1,7 @@
 mod commands;
 mod db;
 mod http_sync;
+mod log;
 mod models;
 mod notify;
 mod parse;
@@ -44,6 +45,8 @@ pub fn run() {
                 .app_data_dir()
                 .map_err(|e| format!("获取数据目录失败: {e}"))?;
             std::fs::create_dir_all(&data_dir)?;
+            log::init(&data_dir);
+            log_info!("startup", "应用启动，数据目录: {}", data_dir.display());
             let db_path = data_dir.join("task-app.db");
 
             let store = Store::open(&db_path)
@@ -129,6 +132,9 @@ pub fn run() {
             commands::mark_notifications_read,
             commands::mark_all_notifications_read,
             commands::clear_notifications,
+            commands::write_log,
+            commands::get_log_path,
+            commands::read_logs,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

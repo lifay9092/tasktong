@@ -6,6 +6,7 @@ mod config;
 mod models;
 mod store;
 
+use tracing_subscriber::fmt::writer::MakeWriterExt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,11 +19,22 @@ use store::Store;
 
 #[tokio::main]
 async fn main() -> Result<(), String> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .init();
-
     let cfg = Config::from_args()?;
+
+    // 日志同时输出到控制台和 logs/sync-server.<日期>.log（按天轮转），
+    // 便于追溯同步/网络异常；写文件失败时退化为仅控制台输出。
+    let log_dir = cfg.db_path.parent().unwrap_or(std::path::Path::new(".")).join("logs");
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    if std::fs::create_dir_all(&log_dir).is_ok() {
+        let file_appender = tracing_appender::rolling::daily(&log_dir, "sync-server.log");
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stdout.and(file_appender))
+            .init();
+    } else {
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
+
     if let Some(parent) = cfg.db_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建数据库目录失败: {e}"))?;
     }

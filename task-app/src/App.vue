@@ -17,7 +17,9 @@ import { listen } from '@tauri-apps/api/event'
 import { getVersion } from '@tauri-apps/api/app'
 import { check as checkUpdater, type Update } from '@tauri-apps/plugin-updater'
 import { relaunch } from '@tauri-apps/plugin-process'
+import { revealItemInDir } from '@tauri-apps/plugin-opener'
 import * as api from './api'
+import { logError, logInfo } from './logger'
 import { confirmAction, promptText } from './dialog'
 import { applyTheme, cachedTheme, watchSystemTheme, type Theme } from './theme'
 import type { AppSettings, BackupInfo, Category, ConflictRecord, Directory, GroupBy, Task, Template, ViewMode, ViewPrefs } from './types'
@@ -505,12 +507,15 @@ async function onRemoveDir(dir: Directory) {
 // ---------- 同步 ----------
 async function doSync() {
   syncMsg.value = '同步中…'
+  logInfo('sync', '用户触发手动同步')
   try {
     const r = await api.syncNow()
     syncMsg.value = `拉取 ${r.pulled} / 推送 ${r.pushed} / 冲突 ${r.conflicts}`
+    logInfo('sync', `同步结果：拉取 ${r.pulled} / 推送 ${r.pushed} / 冲突 ${r.conflicts}`)
     await reload()
   } catch (e) {
     syncMsg.value = `同步失败：${e}`
+    logError('sync', `同步失败：${e}`)
   }
 }
 
@@ -520,6 +525,7 @@ const draft = ref<AppSettings | null>(null)
 const testResult = ref('')
 const resyncMsg = ref('')
 const httpTokenDraft = ref('')
+const logFilePath = ref<string | null>(null)
 
 function openSettings() {
   draft.value = settings.value
@@ -543,6 +549,7 @@ function openSettings() {
   httpTokenDraft.value = ''
   shortcutDraft.value = draft.value?.shortcut ?? ''
   shortcutMsg.value = ''
+  api.getLogPath().then((p) => (logFilePath.value = p)).catch(() => {})
   showSettings.value = true
 }
 
@@ -1267,6 +1274,14 @@ function toggleOffset(m: number) {
           </div>
           <div class="field-hint">安装过程中应用会自动退出，完成后将自动重启。</div>
           <div v-if="updateMsg" class="field-hint">{{ updateMsg }}</div>
+          <div class="field-hint" v-if="logFilePath" :title="logFilePath">
+            日志文件：{{ logFilePath }}
+          </div>
+          <div class="row">
+            <button @click="revealItemInDir(logFilePath!).catch(() => {})" :disabled="!logFilePath">
+              打开日志目录
+            </button>
+          </div>
         </section>
 
         <div class="modal-actions">

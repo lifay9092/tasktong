@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use tauri::State;
 
 use crate::db::Store;
+use crate::{log_error, log_info};
 use crate::http_sync::{BackupInfo, HttpSyncConfig, HttpSyncEngine};
 use crate::models::*;
 use crate::secure_store;
@@ -371,24 +372,46 @@ pub async fn sync_now(state: State<'_, AppState>) -> Result<SyncResult, String> 
         let settings = store.get_settings()?;
         (settings.sync.backend.clone(), settings.webdav, settings.http.clone(), secure_store::get_token().unwrap_or_default())
     };
-    if backend == "http" {
+    log_info!("sync", "开始同步，后端={backend}，地址={}", if backend == "http" { &http_cfg.base_url } else { &webdav.url });
+    let started = std::time::Instant::now();
+    let result = if backend == "http" {
         if http_cfg.base_url.trim().is_empty() || token.is_empty() {
             return Err("请先配置 HTTP 服务地址和 token".into());
         }
-        let result = state.http_sync.sync(&HttpSyncConfig {
+        match state.http_sync.sync(&HttpSyncConfig {
             base_url: http_cfg.base_url,
             token,
             insecure: http_cfg.insecure,
-        }).await?;
-        Ok(SyncResult {
-            pulled: result.pulled,
-            pushed: result.applied,
-            conflicts: result.conflicts,
-            last_sync_at: chrono::Utc::now().to_rfc3339(),
-        })
+        }).await {
+            Ok(result) => {
+                log_info!("sync", "HTTP 同步完成：推送={} 拉取={} 冲突={} 耗时={}ms",
+                    result.applied, result.pulled, result.conflicts, started.elapsed().as_millis());
+                Ok(SyncResult {
+                    pulled: result.pulled,
+                    pushed: result.applied,
+                    conflicts: result.conflicts,
+                    last_sync_at: chrono::Utc::now().to_rfc3339(),
+                })
+            },
+            Err(e) => {
+                log_error!("sync", "HTTP 同步失败：{e}（耗时 {}ms）", started.elapsed().as_millis());
+                Err(e)
+            },
+        }
     } else {
-        state.sync.sync(&webdav).await
-    }
+        match state.sync.sync(&webdav).await {
+            Ok(r) => {
+                log_info!("sync", "WebDAV 同步完成：推送={} 拉取={} 冲突={} 耗时={}ms",
+                    r.pushed, r.pulled, r.conflicts, started.elapsed().as_millis());
+                Ok(r)
+            },
+            Err(e) => {
+                log_error!("sync", "WebDAV 同步失败：{e}（耗时 {}ms）", started.elapsed().as_millis());
+                Err(e)
+            },
+        }
+    };
+    result
 }
 
 /// 重置推送游标后全量同步（换目录/换服务器/数据不一致时用）
@@ -569,4 +592,24 @@ pub fn clear_notifications(state: State<'_, AppState>) -> R<()> {
         Ok(()) => ok(()),
         Err(e) => Ok(ApiResponse::err(e)),
     }
+}
+
+// ==================== 日志 ====================
+
+/// 前端写入日志（统一落盘到 app_data_dir/logs/task-app.log）
+#[tauri::command]
+pub fn write_log(level: String, target: String, message: String) {
+    crate::log::write(&level, &target, &message);
+}
+
+/// 查询日志文件路径（供 UI 展示给用户）
+#[tauri::command]
+pub fn get_log_path() -> Option<String> {
+    crate::log::log_path()
+}
+
+/// 读取最近 N 行日志
+#[tauri::command]
+pub fn read_logs(max_lines: usize) -> Vec<String> {
+    crate::log::read_recent(max_lines)
 }

@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:timezone/data/latest.dart' as tz;
 import 'package:timezone/timezone.dart' as tz;
 
+import 'data/app_logger.dart';
 import 'data/local_store.dart';
 import 'state/app_state.dart';
 import 'ui/screens/home_screen.dart';
@@ -15,6 +16,8 @@ import 'ui/screens/task_detail_sheet.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await AppLogger.init();
+  logInfo('startup', '应用启动');
   tz.initializeTimeZones();
   try {
     tz.setLocalLocation(tz.getLocation('Asia/Shanghai'));
