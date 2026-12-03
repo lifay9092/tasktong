@@ -42,4 +42,4 @@ PY
 
 # 删除旧 asset 后重新上传同名文件（gh release upload --clobber 对同名 asset 有效）
 gh release upload "$TAG" "$TMP/latest.json#latest.json" --clobber --repo "$REPO"
-echo "latest.json 已修正并重新上传"
+echo "latest.json fixed and re-uploaded"
