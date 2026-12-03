@@ -1462,6 +1462,28 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    /// 回归：旧版数据库（conflicts 无 server_rev 列）打开后应自动加列
+    #[test]
+    fn migrate_conflicts_server_rev() {
+        let mut p = std::env::temp_dir();
+        p.push(format!("taskapp-test-migrate-{}.db", uuid::Uuid::new_v4()));
+        let _ = std::fs::remove_file(&p);
+        {
+            let conn = rusqlite::Connection::open(&p).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conflicts (
+                    id TEXT PRIMARY KEY, entity_type TEXT NOT NULL, entity_id TEXT NOT NULL,
+                    local TEXT NOT NULL, remote TEXT NOT NULL, detected_at TEXT NOT NULL
+                 );",
+            ).unwrap();
+        }
+        let store = Store::open(&p).expect("旧库应能升级打开");
+        store.save_http_conflict("task", "t1", "{}", "{}", 6).unwrap();
+        assert_eq!(store.list_conflicts().unwrap().len(), 1);
+        drop(store);
+        let _ = std::fs::remove_file(p);
+    }
+
     /// 回归：解决冲突（保留云端）应写回云端实体并校正 base_rev
     #[test]
     fn resolve_conflict_remote_applies_server_payload() {
