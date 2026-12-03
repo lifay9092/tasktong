@@ -1,7 +1,7 @@
 name: task_app_mobile
 description: 云任务 / 任务通 — Flutter 移动端（与 Tauri 桌面端通过 WebDAV 协同）
 publish_to: none
-version: 0.5.0+6
+version: 0.6.0+7
 environment:
   sdk: ^3.11.3
 dependencies:
