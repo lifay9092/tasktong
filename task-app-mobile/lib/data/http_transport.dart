@@ -10,6 +10,7 @@ import 'dart:io' as io;
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart' as io_client;
 
+import 'app_logger.dart';
 import '../domain/models.dart';
 import 'local_store.dart';
 
@@ -199,12 +200,14 @@ class HttpSyncTransport {
         'timestamp': c.timestamp,
       });
     }
+    logInfo('http', '推送 ${pending.length} 条变更到 v1/sync');
     final data = await _post('v1/sync', {
       'device_id': store.deviceId,
       'changes': changes,
     });
     final applied = asInt(data['applied']);
     final newRev = asInt(data['server_rev']);
+    logInfo('http', '推送结果：成功=$applied server_rev=$newRev 冲突=${(data['conflicts'] as List? ?? const []).length}');
 
     // 冲突：服务端版本生效，本地被覆盖版本存入 conflicts 表供手动合并
     final conflicts = <_ServerConflict>[];
@@ -227,15 +230,21 @@ class HttpSyncTransport {
       }
     }
 
-    // 推送成功后：清本地变更游标，更新每个实体的 base_rev 为服务端新版本
+    // 推送成功后：按服务端返回的"实体级 rev"逐条更新 base_rev。
+    // 不能用全局 newRev 覆盖所有实体：批量推送时各实体 rev 不同，会导致
+    // 后续推送 base_rev 偏大、被判冲突且无法收敛。
     final maxSeq = pending.map((c) => c.seq).reduce((a, b) => a > b ? a : b);
     await store.setLastPushedSeq(maxSeq);
     await store.setServerRev(newRev);
-    for (final c in pending) {
-      if (!conflicts.any((x) => x.entityId == c.entityId && x.entityType == c.entityType)) {
-        await store.setEntityRev(c.entityType, c.entityId, newRev);
-      }
+    final appliedRevs = data['applied_revs'] as List? ?? const [];
+    for (final item in appliedRevs) {
+      final m = asMap(item);
+      final type = m['entity_type']?.toString() ?? 'task';
+      final entityId = m['entity_id']?.toString() ?? '';
+      final rev = asInt(m['rev']);
+      if (rev > 0) await store.setEntityRev(type, entityId, rev);
     }
+    // 冲突实体保持推送前的 base_rev（与服务端当前 rev 一致），不在此更新
     return (applied: applied, serverRev: newRev, conflicts: conflicts.length);
   }
 
@@ -314,9 +323,12 @@ class HttpSyncTransport {
 
   /// 一次完整同步：先推后拉。
   Future<SyncResult> syncOnce() async {
+    final started = DateTime.now();
     try {
       final pushed = await push();
       final (pulled, rev) = await pull();
+      logInfo('sync', 'HTTP 同步完成：推送=${pushed.applied} 拉取=$pulled 冲突=${pushed.conflicts} '
+          '耗时=${DateTime.now().difference(started).inMilliseconds}ms');
       return SyncResult(
         pushed: pushed.applied,
         pulled: pulled,
@@ -324,6 +336,7 @@ class HttpSyncTransport {
         lastSyncAt: nowIso(),
       );
     } catch (e) {
+      logError('sync', 'HTTP 同步失败：$e（耗时 ${DateTime.now().difference(started).inMilliseconds}ms）');
       return SyncResult(error: e.toString());
     }
   }

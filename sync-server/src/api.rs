@@ -128,14 +128,34 @@ async fn pull_handler(
     State(state): State<AppState>,
     Query(q): Query<SyncQuery>,
 ) -> Result<Json<PullResponse>, ApiError> {
-    Ok(Json(state.store.lock().unwrap().pull(q.since, q.limit)?))
+    let start = std::time::Instant::now();
+    let resp = state.store.lock().unwrap().pull(q.since, q.limit)?;
+    tracing::debug!(
+        "pull since={} limit={} → {} 条, next_rev={}, 耗时={}ms",
+        q.since, q.limit, resp.changes.len(), resp.next_rev, start.elapsed().as_millis()
+    );
+    Ok(Json(resp))
 }
 
 async fn push_handler(
     State(state): State<AppState>,
     Json(body): Json<PushRequest>,
 ) -> Result<Json<PushResponse>, ApiError> {
+    let start = std::time::Instant::now();
+    let device = body.device_id.clone();
+    let change_count = body.changes.len();
     let result = state.store.lock().unwrap().push(&body)?;
+    tracing::info!(
+        "push device={} 变更={} → 成功={} 冲突={} server_rev={} 耗时={}ms",
+        device, change_count, result.applied, result.conflicts.len(),
+        result.server_rev, start.elapsed().as_millis()
+    );
+    for c in &result.conflicts {
+        tracing::warn!(
+            "冲突: change={} type={} id={} reason={} server_rev={}",
+            c.id, c.entity_type, c.entity_id, c.reason, c.server_rev
+        );
+    }
     if result.applied > 0 && result.server_rev > 0 {
         state.broadcast_rev(result.server_rev);
     }

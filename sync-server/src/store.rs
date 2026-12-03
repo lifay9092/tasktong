@@ -146,6 +146,7 @@ impl Store {
 
         let mut applied = 0usize;
         let mut conflicts = Vec::new();
+        let mut applied_revs = Vec::new();
 
         for c in &req.changes {
             // 幂等：变更 id 已存在则跳过
@@ -212,6 +213,12 @@ impl Store {
             )
             .map_err(|e| e.to_string())?;
             applied += 1;
+            applied_revs.push(AppliedRev {
+                change_id: c.id.clone(),
+                entity_type: c.entity_type.clone(),
+                entity_id: c.entity_id.clone(),
+                rev: server_rev,
+            });
         }
 
         tx.execute(
@@ -221,7 +228,7 @@ impl Store {
         .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
 
-        Ok(PushResponse { applied, server_rev, conflicts })
+        Ok(PushResponse { applied, server_rev, conflicts, applied_revs })
     }
 
     /// 全量快照（按类型序列化 entities.data）。
@@ -431,5 +438,41 @@ mod tests {
         let p3 = store.pull(p2.next_rev, 2).unwrap();
         assert_eq!(p3.changes[0].rev, 5);
         assert!(!p3.has_more);
+    }
+
+    /// 批量推送时每条变更返回各自的实体级 rev（不是全局 server_rev）
+    #[test]
+    fn push_returns_per_entity_revs() {
+        let mut store = Store::open_in_memory().unwrap();
+        let changes = vec![
+            change("c1", "t1", 0, "A"),
+            change("c2", "t2", 0, "B"),
+            change("c3", "t1", 1, "A2"),
+        ];
+        let resp = store.push(&PushRequest { device_id: "d1".into(), changes }).unwrap();
+        assert_eq!(resp.server_rev, 3);
+        assert_eq!(resp.applied_revs.len(), 3);
+        assert_eq!(resp.applied_revs[0].rev, 1);
+        assert_eq!(resp.applied_revs[1].rev, 2);
+        assert_eq!(resp.applied_revs[2].rev, 3);
+        assert_eq!(resp.applied_revs[0].entity_id, "t1");
+    }
+
+    /// base_rev 偏大时判冲突且不分配新 rev，也不出现在 applied_revs 中
+    #[test]
+    fn push_conflict_excludes_applied_rev() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.push(&PushRequest {
+            device_id: "d1".into(),
+            changes: vec![change("c1", "t1", 0, "A")],
+        }).unwrap();
+        let resp = store.push(&PushRequest {
+            device_id: "d1".into(),
+            changes: vec![change("c2", "t1", 5, "A2")], // base_rev 偏大
+        }).unwrap();
+        assert_eq!(resp.applied, 0);
+        assert_eq!(resp.conflicts.len(), 1);
+        assert_eq!(resp.conflicts[0].server_rev, 1);
+        assert!(resp.applied_revs.is_empty());
     }
 }

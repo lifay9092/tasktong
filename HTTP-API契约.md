@@ -106,9 +106,17 @@ HTTP 状态码：`400` 参数错误 / `401` token 无效 / `409` 冲突（仅 sy
       "server_payload": { /* 服务端当前实体 */ },
       "server_rev": 124
     }
+  ],
+  "applied_revs": [
+    { "change_id": "uuid", "entity_type": "task", "entity_id": "uuid", "rev": 125 }
   ]
 }
 ```
+
+> `applied_revs`（2026-12-03 增补，前向兼容字段，旧客户端忽略）：每条**被接受的变更**写入后的实体级 rev。
+> 客户端必须按它逐条更新本地 `entity_rev`，**不能用全局 `server_rev` 覆盖所有实体**——批量推送时各实体 rev 不同，
+> 错误赋值会导致后续推送 `base_rev` 偏大、被判冲突且用户解决后仍反复冲突。
+> 冲突实体不出现在 `applied_revs` 中，其 `entity_rev` 保持推送前的值。
 
 服务端规则：
 1. 整个请求在单个 SQLite 事务内处理；
@@ -117,6 +125,7 @@ HTTP 状态码：`400` 参数错误 / `401` token 无效 / `409` 冲突（仅 sy
    - `rev = ++global_rev`；
    - upsert `entities(type,id,rev,deleted,data)`；
    - insert `changes(rev,id,type,entity_id,op,payload,timestamp)`；
+   - 将该实体的 `(change_id, entity_type, entity_id, rev)` 追加到 `applied_revs`；
 4. `base_rev` 不匹配 → 不覆盖，加入 `conflicts`；
 5. `server_rev` = 事务结束后的全局 `rev`。
 

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::db::Store;
+use crate::{log_error, log_info, log_warn};
 use crate::models::*;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -220,24 +221,35 @@ impl HttpSyncEngine {
                     "timestamp": c.timestamp,
                 }));
             }
+            let push_url = Self::url(cfg, "v1/sync");
+            log_info!("http", "推送 {} 条变更 → {}", pending.len(), push_url);
             let resp = client
-                .post(Self::url(cfg, "v1/sync"))
+                .post(&push_url)
                 .header("Authorization", &auth)
                 .json(&json!({"device_id": device_id, "changes": changes}))
-                .send().await.map_err(|e| e.to_string())?;
-            if !resp.status().is_success() {
-                return Err(format!("推送返回 {}", resp.status()));
+                .send().await.map_err(|e| {
+                    log_error!("http", "推送请求失败: {e}");
+                    e.to_string()
+                })?;
+            let push_status = resp.status();
+            if !push_status.is_success() {
+                log_error!("http", "推送返回 HTTP {push_status}");
+                return Err(format!("推送返回 {push_status}"));
             }
             let data: Value = resp.json().await.map_err(|e| e.to_string())?;
             pushed = data.get("applied").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             server_rev = data.get("server_rev").and_then(|v| v.as_i64()).unwrap_or(server_rev);
             conflicts = data.get("conflicts").and_then(|v| v.as_array())
                 .map(|a| a.len()).unwrap_or(0);
+            log_info!("http", "推送结果：成功={pushed} 冲突={conflicts} server_rev={server_rev}");
             // 服务端冲突：记录被覆盖的本地版本
             if let Some(cs) = data.get("conflicts").and_then(|v| v.as_array()) {
                 for c in cs {
                     let entity_id = c.get("entity_id").and_then(|v| v.as_str()).unwrap_or("");
                     let entity_type = c.get("entity_type").and_then(|v| v.as_str()).unwrap_or("task");
+                    let server_rev = c.get("server_rev").and_then(|v| v.as_i64()).unwrap_or(0);
+                    log_warn!("sync", "冲突：type={entity_type} id={entity_id} server_rev={server_rev} reason={}",
+                        c.get("reason").and_then(|v| v.as_str()).unwrap_or(""));
                     let local = {
                         let store = self.store.lock().unwrap();
                         store.get_task(entity_id).ok().flatten()
@@ -246,19 +258,30 @@ impl HttpSyncEngine {
                         if let Ok(local_json) = serde_json::to_string(&task) {
                             let store = self.store.lock().unwrap();
                             let remote = c.get("server_payload").map(|v| v.to_string()).unwrap_or_default();
-                            let _ = store.save_http_conflict(entity_type, entity_id, &local_json, &remote);
+                            let _ = store.save_http_conflict(entity_type, entity_id, &local_json, &remote, server_rev);
                         }
                     }
                 }
             }
             // 更新本地游标与每个实体的 base_rev
+            // 关键：必须按服务端返回的"实体级 rev"逐条设置，不能用全局 server_rev。
+            // 批量推送时每条变更的实体 rev 不同，用全局值会导致后续推送 base_rev 偏大，
+            // 被服务端判为冲突且无法收敛（用户解决冲突后再次同步仍冲突）。
             let max_seq = pending.iter().map(|c| c.seq).max().unwrap_or(0);
             let store = self.store.lock().unwrap();
             store.set_kv("last_pushed_seq", &max_seq.to_string())?;
             store.set_server_rev(server_rev)?;
-            for c in &pending {
-                store.set_entity_rev(&c.entity_type.to_string(), &c.entity_id, server_rev)?;
+            if let Some(list) = data.get("applied_revs").and_then(|v| v.as_array()) {
+                for item in list {
+                    let entity_type = item.get("entity_type").and_then(|v| v.as_str()).unwrap_or("task");
+                    let entity_id = item.get("entity_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let rev = item.get("rev").and_then(|v| v.as_i64()).unwrap_or(0);
+                    if rev > 0 {
+                        store.set_entity_rev(entity_type, entity_id, rev)?;
+                    }
+                }
             }
+            // 冲突实体：不更新 base_rev，保持与服务端当前 rev 一致（新解决的版本会以正确 base_rev 推送）
         }
 
         // ---- 拉取 ----
@@ -266,16 +289,23 @@ impl HttpSyncEngine {
             let store = self.store.lock().unwrap();
             store.server_rev()?
         };
+        let pull_url = Self::url(cfg, &format!("v1/sync?since={since}&limit=500"));
         let resp = client
-            .get(Self::url(cfg, &format!("v1/sync?since={since}&limit=500")))
+            .get(&pull_url)
             .header("Authorization", &auth)
-            .send().await.map_err(|e| e.to_string())?;
-        if !resp.status().is_success() {
-            return Err(format!("拉取返回 {}", resp.status()));
+            .send().await.map_err(|e| {
+                log_error!("http", "拉取请求失败: {e}");
+                e.to_string()
+            })?;
+        let pull_status = resp.status();
+        if !pull_status.is_success() {
+            log_error!("http", "拉取返回 HTTP {pull_status}");
+            return Err(format!("拉取返回 {pull_status}"));
         }
         let data: Value = resp.json().await.map_err(|e| e.to_string())?;
         let changes = data.get("changes").and_then(|v| v.as_array()).cloned().unwrap_or_default();
         let next_rev = data.get("next_rev").and_then(|v| v.as_i64()).unwrap_or(since);
+        log_info!("http", "拉取结果：{} 条变更，since={since} → next_rev={next_rev}", changes.len());
         let pulled = {
             let store = self.store.lock().unwrap();
             store.apply_server_changes(&changes, next_rev)?

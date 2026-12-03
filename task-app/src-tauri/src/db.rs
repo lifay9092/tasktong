@@ -125,6 +125,23 @@ impl Store {
             "#,
         )
         .map_err(|e| format!("建表失败: {e}"))?;
+
+        // 幂等迁移：conflicts 增加 server_rev 列（解决冲突后校正 base_rev 用）
+        let has_server_rev = conn
+            .prepare("PRAGMA table_info(conflicts)")
+            .map_err(|e| e.to_string())?
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .any(|name| name == "server_rev");
+        if !has_server_rev {
+            conn.execute(
+                "ALTER TABLE conflicts ADD COLUMN server_rev INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|e| format!("迁移 conflicts.server_rev 失败: {e}"))?;
+        }
+
         Ok(())
     }
 
@@ -674,28 +691,56 @@ impl Store {
 
     /// 解决冲突：
     /// - `local`  → 以留存的本地副本覆盖当前数据（重新入库并同步到云端）
-    /// - `remote` → 云端版本已生效，直接移除记录
+    /// - `remote` → 以云端副本覆盖本地实体（服务端已生效，拉取游标会跳过该变更，必须显式写回）
     /// - `merged` → 以用户合并后的任务入库
     pub fn resolve_conflict(&self, id: &str, resolution: &str, merged: Option<Task>) -> Result<(), String> {
-        let local: Option<String> = {
+        let record = {
             let conn = self.conn.lock().unwrap();
-            conn.query_row("SELECT local FROM conflicts WHERE id = ?1", params![id], |r| r.get(0))
-                .optional()
-                .map_err(|e| e.to_string())?
+            conn.query_row(
+                "SELECT local, remote, server_rev FROM conflicts WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
         };
-        let Some(local) = local else {
+        let Some((local, remote, server_rev)) = record else {
             return Err("冲突记录不存在或已解决".into());
         };
         match resolution {
             "local" => {
                 let task: Task = serde_json::from_str(&local).map_err(|e| format!("本地副本解析失败：{e}"))?;
-                self.upsert_task(task)?;
+                let saved = self.upsert_task(task)?;
+                // 以本地副本重新推送时，base_rev 必须对齐服务端当前 rev
+                if server_rev > 0 {
+                    self.set_entity_rev("task", &saved.id, server_rev)?;
+                }
+            }
+            "remote" => {
+                // 拉取游标已越过冲突产生的服务端 rev，云端版本不会再被拉下来，
+                // 必须把 conflict.remote 写回本地，否则选"保留云端"后本地仍是旧版本。
+                if !remote.is_empty() && remote != "null" {
+                    let task: Task = serde_json::from_str(&remote)
+                        .map_err(|e| format!("云端副本解析失败：{e}"))?;
+                    let saved = self.upsert_task(task)?;
+                    if server_rev > 0 {
+                        self.set_entity_rev("task", &saved.id, server_rev)?;
+                    }
+                }
             }
             "merged" => {
                 let task = merged.ok_or("缺少合并后的任务数据")?;
-                self.upsert_task(task)?;
+                let saved = self.upsert_task(task)?;
+                if server_rev > 0 {
+                    self.set_entity_rev("task", &saved.id, server_rev)?;
+                }
             }
-            "remote" => {}
             other => return Err(format!("未知的冲突解决方式：{other}")),
         }
         let conn = self.conn.lock().unwrap();
@@ -864,18 +909,28 @@ impl Store {
     }
 
     /// 记录 HTTP 同步冲突（远端版本已生效，本地副本留存供手动合并）。
+    /// 保存 HTTP 同步冲突。按 (entity_type, entity_id) 去重（旧实现每次新 UUID，
+    /// 导致解决后再次同步累积同样的冲突）；server_rev 用于解决后校正实体 base_rev。
     pub fn save_http_conflict(
         &self, entity_type: &str, entity_id: &str, local: &str, remote: &str,
+        server_rev: i64,
     ) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
+        // 先删同实体旧记录（只保留一条最新冲突），再插入
         conn.execute(
-            "INSERT OR REPLACE INTO conflicts (id,entity_type,entity_id,local,remote,detected_at)
-             VALUES (?1,?2,?3,?4,?5,?6)",
+            "DELETE FROM conflicts WHERE entity_type = ?1 AND entity_id = ?2",
+            params![entity_type, entity_id],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO conflicts (id,entity_type,entity_id,local,remote,detected_at,server_rev)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)",
             params![
                 uuid::Uuid::new_v4().to_string(), entity_type, entity_id,
-                local, remote, chrono::Utc::now().to_rfc3339(),
+                local, remote, chrono::Utc::now().to_rfc3339(), server_rev,
             ],
-        ).map_err(|e| e.to_string())?;
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -1389,6 +1444,41 @@ mod tests {
         reopen.status = TaskStatus::Todo;
         let reopen = store.upsert_task(reopen).unwrap();
         assert!(reopen.completed_at.is_none(), "撤销完成应清空 completed_at");
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// 回归：同一实体的 HTTP 冲突只保留一条，重复同步不累积
+    #[test]
+    fn http_conflict_dedupes_by_entity() {
+        let (store, path) = temp_store("conflictdedupe");
+        store.save_http_conflict("task", "t1", "{\"name\":\"本地\"}", "{\"name\":\"云端\"}", 7).unwrap();
+        assert_eq!(store.list_conflicts().unwrap().len(), 1);
+        store.save_http_conflict("task", "t1", "{\"name\":\"本地2\"}", "{\"name\":\"云端2\"}", 8).unwrap();
+        assert_eq!(store.list_conflicts().unwrap().len(), 1, "同实体冲突应去重");
+        let c = &store.list_conflicts().unwrap()[0];
+        assert_eq!(c.local["name"], "本地2");
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// 回归：解决冲突（保留云端）应写回云端实体并校正 base_rev
+    #[test]
+    fn resolve_conflict_remote_applies_server_payload() {
+        let (store, path) = temp_store("resolveremote");
+        let local = store.upsert_task(serde_json::from_str(r#"{"id":"t1","name":"旧本地"}"#).unwrap()).unwrap();
+        let remote = serde_json::to_string(&Task {
+            name: "云端新版".into(),
+            ..local.clone()
+        }).unwrap();
+        store.save_http_conflict("task", &local.id, &serde_json::to_string(&local).unwrap(), &remote, 9).unwrap();
+        let cid = store.list_conflicts().unwrap()[0].id.clone();
+
+        store.resolve_conflict(&cid, "remote", None).unwrap();
+        let saved = store.get_task(&local.id).unwrap().unwrap();
+        assert_eq!(saved.name, "云端新版", "保留云端应写回远端内容");
+        assert_eq!(store.entity_rev("task", &local.id).unwrap(), 9, "base_rev 应校正为服务端 rev");
+        assert!(store.list_conflicts().unwrap().is_empty(), "解决后冲突记录应删除");
         drop(store);
         let _ = std::fs::remove_file(path);
     }

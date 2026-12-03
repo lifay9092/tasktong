@@ -120,11 +120,23 @@ pub struct ConflictInfo {
     pub server_rev: i64,
 }
 
+/// 单条被接受的变更的实体级 rev（供客户端精确更新 base_rev）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppliedRev {
+    pub change_id: String,
+    pub entity_type: EntityType,
+    pub entity_id: String,
+    pub rev: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PushResponse {
     pub applied: usize,
     pub server_rev: i64,
     pub conflicts: Vec<ConflictInfo>,
+    /// 每条成功变更写入后的实体版本；旧客户端忽略此字段（前向兼容）
+    #[serde(default)]
+    pub applied_revs: Vec<AppliedRev>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
