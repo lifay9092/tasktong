@@ -271,17 +271,39 @@ impl HttpSyncEngine {
             let store = self.store.lock().unwrap();
             store.set_kv("last_pushed_seq", &max_seq.to_string())?;
             store.set_server_rev(server_rev)?;
-            if let Some(list) = data.get("applied_revs").and_then(|v| v.as_array()) {
-                for item in list {
-                    let entity_type = item.get("entity_type").and_then(|v| v.as_str()).unwrap_or("task");
-                    let entity_id = item.get("entity_id").and_then(|v| v.as_str()).unwrap_or("");
-                    let rev = item.get("rev").and_then(|v| v.as_i64()).unwrap_or(0);
-                    if rev > 0 {
-                        store.set_entity_rev(entity_type, entity_id, rev)?;
+            match data.get("applied_revs") {
+                Some(Value::Array(list)) => {
+                    // 新服务端：按实体级 rev 精确设置（批量推送时各实体 rev 不同）
+                    for item in list {
+                        let entity_type = item.get("entity_type").and_then(|v| v.as_str()).unwrap_or("task");
+                        let entity_id = item.get("entity_id").and_then(|v| v.as_str()).unwrap_or("");
+                        let rev = item.get("rev").and_then(|v| v.as_i64()).unwrap_or(0);
+                        if rev > 0 {
+                            store.set_entity_rev(entity_type, entity_id, rev)?;
+                        }
+                    }
+                    // 冲突实体不在 applied_revs 中，其 base_rev 保持推送前的值
+                }
+                _ => {
+                    // 兼容旧服务端（未返回 applied_revs）：退化为全局 rev，
+                    // 但至少跳过冲突实体，避免错误 base_rev 在冲突后进一步放大。
+                    let conflict_keys: Vec<(&str, &str)> = data.get("conflicts")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| arr.iter().map(|c| (
+                            c.get("entity_type").and_then(|v| v.as_str()).unwrap_or("task"),
+                            c.get("entity_id").and_then(|v| v.as_str()).unwrap_or(""),
+                        )).collect())
+                        .unwrap_or_default();
+                    for c in &pending {
+                        let t = c.entity_type.to_string();
+                        let is_conflict = conflict_keys.iter()
+                            .any(|(ct, id)| ct == &t && id == &c.entity_id);
+                        if !is_conflict {
+                            store.set_entity_rev(&t, &c.entity_id, server_rev)?;
+                        }
                     }
                 }
             }
-            // 冲突实体：不更新 base_rev，保持与服务端当前 rev 一致（新解决的版本会以正确 base_rev 推送）
         }
 
         // ---- 拉取 ----

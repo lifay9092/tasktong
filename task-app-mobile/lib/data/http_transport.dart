@@ -236,15 +236,25 @@ class HttpSyncTransport {
     final maxSeq = pending.map((c) => c.seq).reduce((a, b) => a > b ? a : b);
     await store.setLastPushedSeq(maxSeq);
     await store.setServerRev(newRev);
-    final appliedRevs = data['applied_revs'] as List? ?? const [];
-    for (final item in appliedRevs) {
-      final m = asMap(item);
-      final type = m['entity_type']?.toString() ?? 'task';
-      final entityId = m['entity_id']?.toString() ?? '';
-      final rev = asInt(m['rev']);
-      if (rev > 0) await store.setEntityRev(type, entityId, rev);
+    final appliedRevsRaw = data['applied_revs'];
+    if (appliedRevsRaw is List) {
+      // 新服务端：按实体级 rev 精确设置（批量推送时各实体 rev 不同）
+      for (final item in appliedRevsRaw) {
+        final m = asMap(item);
+        final type = m['entity_type']?.toString() ?? 'task';
+        final entityId = m['entity_id']?.toString() ?? '';
+        final rev = asInt(m['rev']);
+        if (rev > 0) await store.setEntityRev(type, entityId, rev);
+      }
+      // 冲突实体不在 applied_revs 中，其 base_rev 保持推送前的值
+    } else {
+      // 兼容旧服务端（未返回 applied_revs）：退化为全局 rev，但跳过冲突实体
+      for (final c in pending) {
+        final isConflict = conflicts.any(
+          (x) => x.entityId == c.entityId && x.entityType == c.entityType);
+        if (!isConflict) await store.setEntityRev(c.entityType, c.entityId, newRev);
+      }
     }
-    // 冲突实体保持推送前的 base_rev（与服务端当前 rev 一致），不在此更新
     return (applied: applied, serverRev: newRev, conflicts: conflicts.length);
   }
 
