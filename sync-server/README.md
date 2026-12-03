@@ -39,6 +39,22 @@ cargo build --release
 # 产物 target/release/sync-server
 ```
 
+本地打包发布产物（二进制 + check-update.sh + .version + sha256，输出到 `dist/`）：
+
+```bash
+# 已构建好时直接打包
+./package.sh
+
+# 未构建时先 cargo build --release 再打包
+./package.sh --release
+
+# 指定 tag（与 CI 一致）
+TAG=v0.5.0 ./package.sh
+```
+
+产物命名：Linux 为 `sync-server-vX.Y.Z-linux-x86_64.tar.gz`，Windows 为
+`sync-server-vX.Y.Z-windows-x86_64.zip`，均附 `.sha256`。CI 发版复用同一个脚本。
+
 ## 运行
 
 开发（明文 HTTP，仅本机/内网测试）：

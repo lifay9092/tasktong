@@ -194,16 +194,10 @@ jobs:
         working-directory: sync-server
 
       - name: 打包 tar.gz 并计算 sha256
+        working-directory: sync-server
         env:
           TAG: ${{ github.ref_name }}
-        run: |
-          TGZ="sync-server-${TAG}-linux-x86_64.tar.gz"
-          tar -czf "$TGZ" \
-            -C sync-server/target/release sync-server \
-            -C "${{ github.workspace }}/sync-server" check-update.sh
-          sha256sum "$TGZ" > "$TGZ.sha256"
-          echo "打包完成：$TGZ"
-          ls -lh "$TGZ" "$TGZ.sha256"
+        run: bash ./package.sh
 
       - name: 上传服务端包到 Release
         uses: softprops/action-gh-release@v2
@@ -212,5 +206,5 @@ jobs:
         with:
           tag_name: ${{ github.ref_name }}
           files: |
-            sync-server-*-linux-x86_64.tar.gz
-            sync-server-*-linux-x86_64.tar.gz.sha256
+            sync-server/dist/sync-server-*-linux-x86_64.tar.gz
+            sync-server/dist/sync-server-*-linux-x86_64.tar.gz.sha256

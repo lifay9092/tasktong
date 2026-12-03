@@ -1,6 +1,9 @@
 # Cargo build artifacts
 /target/
 
+# 打包产物
+/dist/
+
 # 本地数据库（含用户数据，不入库）
 *.db
 *.db-shm
