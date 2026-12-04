@@ -434,15 +434,19 @@ pub async fn test_webdav(cfg: WebdavConfig) -> Result<String, String> {
 
 #[tauri::command]
 pub async fn test_http_connection(cfg: HttpConfig) -> Result<String, String> {
-    let token = secure_store::get_token()?;
+    let token = secure_store::get_token().map_err(|e| {
+        log_error!("http", "读取 API token 失败: {e}");
+        e
+    })?;
     if token.is_empty() {
+        log_error!("http", "连接测试失败：未保存 API token");
         return Err("请先保存 API token".into());
     }
     HttpSyncEngine::test_connection(&HttpSyncConfig {
         base_url: cfg.base_url,
         token,
         insecure: cfg.insecure,
-    }).await
+    }).await.map_err(|e| { log_error!("http", "HTTP 连接测试失败: {e}"); e })
 }
 
 #[tauri::command]
@@ -453,13 +457,14 @@ pub async fn http_bootstrap(state: State<'_, AppState>) -> Result<usize, String>
         (settings.http.clone(), secure_store::get_token().unwrap_or_default())
     };
     if cfg.base_url.trim().is_empty() || token.is_empty() {
+        log_error!("http", "HTTP 全量拉取失败：未配置服务地址或 token");
         return Err("请先配置 HTTP 服务地址和 token".into());
     }
     state.http_sync.bootstrap(&HttpSyncConfig {
         base_url: cfg.base_url,
         token,
         insecure: cfg.insecure,
-    }).await
+    }).await.map_err(|e| { log_error!("http", "HTTP 全量拉取失败: {e}"); e })
 }
 
 #[tauri::command]
@@ -476,11 +481,12 @@ pub async fn http_import_local(state: State<'_, AppState>) -> Result<usize, Stri
         (settings.http.clone(), secure_store::get_token().unwrap_or_default())
     };
     if cfg.base_url.trim().is_empty() || token.is_empty() {
+        log_error!("http", "HTTP 本地导入失败：未配置服务地址或 token");
         return Err("请先配置 HTTP 服务地址和 token".into());
     }
     state.http_sync.import_local_data(&HttpSyncConfig {
         base_url: cfg.base_url, token, insecure: cfg.insecure,
-    }).await
+    }).await.map_err(|e| { log_error!("http", "HTTP 本地导入失败: {e}"); e })
 }
 
 #[tauri::command]
@@ -498,6 +504,7 @@ fn http_cfg_from_state(state: &AppState) -> Result<HttpSyncConfig, String> {
     };
     let token = secure_store::get_token().unwrap_or_default();
     if cfg.base_url.trim().is_empty() || token.is_empty() {
+        log_error!("backup", "备份操作失败：未配置 HTTP 服务地址或 token");
         return Err("请先配置 HTTP 服务地址和 token".into());
     }
     Ok(HttpSyncConfig { base_url: cfg.base_url, token, insecure: cfg.insecure })
@@ -506,19 +513,19 @@ fn http_cfg_from_state(state: &AppState) -> Result<HttpSyncConfig, String> {
 #[tauri::command]
 pub async fn http_list_backups(state: State<'_, AppState>) -> Result<Vec<BackupInfo>, String> {
     let cfg = http_cfg_from_state(&state)?;
-    HttpSyncEngine::list_backups(&cfg).await
+    HttpSyncEngine::list_backups(&cfg).await.map_err(|e| { log_error!("backup", "列出备份失败: {e}"); e })
 }
 
 #[tauri::command]
 pub async fn http_create_backup(state: State<'_, AppState>) -> Result<BackupInfo, String> {
     let cfg = http_cfg_from_state(&state)?;
-    HttpSyncEngine::create_backup(&cfg).await
+    HttpSyncEngine::create_backup(&cfg).await.map_err(|e| { log_error!("backup", "创建备份失败: {e}"); e })
 }
 
 #[tauri::command]
 pub async fn http_delete_backup(state: State<'_, AppState>, name: String) -> Result<(), String> {
     let cfg = http_cfg_from_state(&state)?;
-    HttpSyncEngine::delete_backup(&cfg, &name).await
+    HttpSyncEngine::delete_backup(&cfg, &name).await.map_err(|e| { log_error!("backup", "删除备份 {} 失败: {}", name, e); e })
 }
 
 // ==================== 冲突 ====================

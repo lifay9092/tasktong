@@ -1,6 +1,6 @@
 [package]
 name = "sync-server"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
 description = "任务通 Sync Server —— 单权威数据源（Rust + Axum + SQLite）"
 

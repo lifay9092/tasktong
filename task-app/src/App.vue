@@ -18,9 +18,9 @@ import { listen } from '@tauri-apps/api/event'
 import { getVersion } from '@tauri-apps/api/app'
 import { check as checkUpdater, type Update } from '@tauri-apps/plugin-updater'
 import { relaunch } from '@tauri-apps/plugin-process'
-import { revealItemInDir } from '@tauri-apps/plugin-opener'
+import { openUrl, revealItemInDir } from '@tauri-apps/plugin-opener'
 import * as api from './api'
-import { logError, logInfo } from './logger'
+import { logError, logInfo, logWarn } from './logger'
 import { confirmAction, promptText } from './dialog'
 import { applyTheme, cachedTheme, watchSystemTheme, type Theme } from './theme'
 import { duplicateTask } from './taskUtils'
@@ -189,7 +189,8 @@ async function reload() {
     conflicts.value = await api.listConflicts()
     unreadNotices.value = await api.unreadNotificationCount()
   } catch (e) {
-    console.error(e)
+    console.error('读取本地数据失败', e)
+    logError('data', `读取本地数据失败：${e instanceof Error ? e.message : e}`)
     syncMsg.value = String(e)
   } finally {
     loading.value = false
@@ -206,7 +207,8 @@ onMounted(async () => {
     applyViewPrefs(settings.value.view_prefs)
     applyTheme((settings.value.theme as Theme) || cachedTheme())
   } catch (e) {
-    console.error(e)
+    console.error('读取设置失败', e)
+    logError('settings', `读取设置失败：${e instanceof Error ? e.message : e}`)
   }
   window.addEventListener('keydown', onKey)
   unlistenSystemTheme = watchSystemTheme(() => (settings.value?.theme as Theme) ?? cachedTheme())
@@ -273,6 +275,7 @@ function persistViewPrefs() {
       await api.saveSettings(next)
     } catch (e) {
       console.error('保存视图偏好失败', e)
+      logError('settings', `保存视图偏好失败：${e instanceof Error ? e.message : e}`)
     }
   }, 400)
 }
@@ -295,6 +298,7 @@ async function guard(label: string, fn: () => Promise<void>) {
     await fn()
   } catch (e) {
     console.error(label, e)
+    logError('task', `${label}失败：${e instanceof Error ? e.message : e}`)
     syncMsg.value = `${label}失败：${e instanceof Error ? e.message : e}`
   }
 }
@@ -596,6 +600,7 @@ async function testConnection() {
     }
   } catch (e) {
     testResult.value = `失败：${e}`
+    logError('http', `连接测试失败（${draft.value?.sync?.backend ?? 'webdav'}）：${e instanceof Error ? e.message : e}`)
   }
 }
 
@@ -610,6 +615,7 @@ async function bootstrapHttp() {
     await reload()
   } catch (e) {
     resyncMsg.value = `失败：${e}`
+    logError('http', `HTTP 全量拉取失败：${e instanceof Error ? e.message : e}`)
   }
 }
 
@@ -624,6 +630,7 @@ async function importHttp() {
     await reload()
   } catch (e) {
     resyncMsg.value = `失败：${e}`
+    logError('http', `HTTP 本地导入失败：${e instanceof Error ? e.message : e}`)
   }
 }
 
@@ -637,9 +644,11 @@ async function doResync() {
     settings.value = draft.value
     const r = await api.resyncAll()
     resyncMsg.value = `完成：推送 ${r.pushed} / 拉取 ${r.pulled} / 冲突 ${r.conflicts}`
+    logInfo('http', `全量同步完成：推送 ${r.pushed} / 拉取 ${r.pulled} / 冲突 ${r.conflicts}`)
     await reload()
   } catch (e) {
     resyncMsg.value = `失败：${e}`
+    logError('http', `全量同步失败：${e instanceof Error ? e.message : e}`)
   }
 }
 
@@ -730,6 +739,7 @@ async function applyShortcut() {
     shortcutMsg.value = v ? `已生效：${v}` : '已关闭快捷键'
   } catch (e) {
     shortcutMsg.value = `失败：${e instanceof Error ? e.message : e}`
+    logError('shortcut', `快捷键设置失败：${e instanceof Error ? e.message : e}`)
   }
 }
 
@@ -746,6 +756,7 @@ async function loadBackups() {
     backups.value = await api.httpListBackups()
   } catch (e) {
     backupMsg.value = `加载失败：${e instanceof Error ? e.message : e}`
+    logError('backup', `加载备份列表失败：${e instanceof Error ? e.message : e}`)
   } finally {
     backupBusy.value = false
   }
@@ -760,6 +771,7 @@ async function doCreateBackup() {
     await loadBackups()
   } catch (e) {
     backupMsg.value = `备份失败：${e instanceof Error ? e.message : e}`
+    logError('backup', `创建备份失败：${e instanceof Error ? e.message : e}`)
   } finally {
     backupBusy.value = false
   }
@@ -775,6 +787,7 @@ async function doDeleteBackup(name: string) {
     await loadBackups()
   } catch (e) {
     backupMsg.value = `删除失败：${e instanceof Error ? e.message : e}`
+    logError('backup', `删除备份 ${name} 失败：${e instanceof Error ? e.message : e}`)
   } finally {
     backupBusy.value = false
   }
@@ -793,6 +806,8 @@ const appVersion = ref('')
 // 用普通变量持有实例，只把可序列化的展示数据放进 ref 驱动 UI。
 let pendingUpdate: Update | null = null
 const updateInfo = ref<{ version: string; date?: string; body?: string } | null>(null)
+/** 当前更新包下载直链，用于自动更新失败时手动打开浏览器下载 */
+const updateDownloadUrl = ref('')
 const updateBusy = ref(false)
 const updateMsg = ref('')
 const downloadTotal = ref(0)
@@ -805,22 +820,47 @@ async function loadAppVersion() {
   }
 }
 
+/**
+ * 调用 updater 检查更新。
+ * 注意：某些网络环境（代理/CDN）会缓存 GitHub 的带签名下载链接，过期后返回 XML 错误页，
+ * 导致 reqwest 解析 JSON 失败（"error decoding response body"）。
+ * 加 no-cache 头绕开缓存，并对瞬时失败做一次重试。
+ */
+function checkWithRetry() {
+  const options = {
+    headers: {
+      'Cache-Control': 'no-cache',
+      Pragma: 'no-cache',
+      // updater 的 reqwest 未启用 gzip 解压，代理若强行 gzip 会导致 "error decoding response body"
+      'Accept-Encoding': 'identity',
+    },
+  }
+  return checkUpdater(options).catch(() => checkUpdater(options))
+}
+
 async function doCheckUpdate(silent = false) {
   if (updateBusy.value) return
   updateBusy.value = true
   if (!silent) updateMsg.value = '正在检查更新…'
   try {
-    const update = await checkUpdater()
+    const update = await checkWithRetry()
     pendingUpdate = update
     if (update) {
       updateInfo.value = { version: update.version, date: update.date, body: update.body }
+      const rawPlatforms = (update.rawJson as Record<string, unknown>)?.platforms as
+        | Record<string, { url?: string }>
+        | undefined
+      const platformKey = Object.keys(rawPlatforms ?? {}).find((k) => k.startsWith('windows-x86_64'))
+      updateDownloadUrl.value = (platformKey && rawPlatforms?.[platformKey]?.url) || ''
       updateMsg.value = `发现新版本 v${update.version}`
     } else {
       updateInfo.value = null
+      updateDownloadUrl.value = ''
       if (!silent) updateMsg.value = `已是最新版本（v${appVersion.value}）`
     }
   } catch (e) {
     updateMsg.value = `检查更新失败：${e instanceof Error ? e.message : e}`
+    logError('updater', `检查更新失败：${e instanceof Error ? e.message : e}`)
   } finally {
     updateBusy.value = false
   }
@@ -831,8 +871,13 @@ async function doInstallUpdate() {
   if (!update || updateBusy.value) return
   updateBusy.value = true
   updateMsg.value = '正在下载更新…'
-  try {
-    await update.downloadAndInstall((event) => {
+  // 代理/CDN 可能缓存带签名的下载链接，过期后返回非安装包内容导致解码/校验失败。
+  // 加 no-cache 头并对瞬时失败重试一次。
+  const downloadOptions = {
+    headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache', 'Accept-Encoding': 'identity' },
+  }
+  const runDownload = () =>
+    update.downloadAndInstall((event) => {
       if (event.event === 'Started' && event.data.contentLength) {
         downloadTotal.value = event.data.contentLength
       } else if (event.event === 'Progress') {
@@ -841,12 +886,33 @@ async function doInstallUpdate() {
           : 0
         updateMsg.value = `正在下载更新… ${pct}%`
       }
-    })
+    }, downloadOptions)
+  try {
+    try {
+      await runDownload()
+    } catch (firstErr) {
+      logWarn('updater', `下载更新首次失败，重试：${firstErr instanceof Error ? firstErr.message : firstErr}`)
+      updateMsg.value = '下载遇到问题，正在重试…'
+      await runDownload()
+    }
     updateMsg.value = '更新已安装，正在重启…'
+    logInfo('updater', `更新包下载完成，准备安装 v${update.version}`)
     await relaunch()
   } catch (e) {
     updateMsg.value = `更新失败：${e instanceof Error ? e.message : e}`
+    logError('updater', `下载/安装更新失败：${e instanceof Error ? e.message : e}`)
     updateBusy.value = false
+  }
+}
+
+/** 自动更新失败时用浏览器打开安装包直链（用户当前网络环境可能拦截 updater 请求） */
+async function openManualDownload() {
+  if (!updateDownloadUrl.value) return
+  try {
+    await openUrl(updateDownloadUrl.value)
+  } catch (e) {
+    updateMsg.value = `打开下载页失败：${e instanceof Error ? e.message : e}`
+    logError('updater', `打开手动下载链接失败：${e instanceof Error ? e.message : e}`)
   }
 }
 
@@ -1306,7 +1372,9 @@ function toggleOffset(m: number) {
             <button v-if="updateInfo" class="primary" :disabled="updateBusy" @click="doInstallUpdate">
               下载并安装
             </button>
+            <button v-if="updateDownloadUrl" @click="openManualDownload">手动下载</button>
           </div>
+          <div class="field-hint">若自动更新失败（网络/代理问题），可点「手动下载」用浏览器获取安装包。</div>
           <div class="field-hint">安装过程中应用会自动退出，完成后将自动重启。</div>
           <div v-if="updateMsg" class="field-hint">{{ updateMsg }}</div>
           <div class="field-hint" v-if="logFilePath" :title="logFilePath">

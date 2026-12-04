@@ -89,6 +89,7 @@ class HttpSyncTransport {
     try {
       return await send();
     } catch (e) {
+      logError('http', '网络请求异常: $e');
       final url = _url('health');
       final host = Uri.tryParse(url)?.host ?? '';
       final isLoopback = host == 'localhost' || host == '127.0.0.1' || host == '::1';
@@ -103,11 +104,21 @@ class HttpSyncTransport {
 
   Future<Map<String, dynamic>> _get(String path) async {
     final r = await _request(() => _client.get(Uri.parse(_url(path)), headers: _headers));
-    if (r.statusCode == 401) throw '认证失败：token 无效或已过期';
-    if (r.statusCode < 200 || r.statusCode >= 300) {
-      throw 'GET $path 返回 ${r.statusCode}: ${utf8.decode(r.bodyBytes)}';
+    if (r.statusCode == 401) {
+      logError('http', 'GET $path 认证失败（401，token 无效或过期）');
+      throw '认证失败：token 无效或已过期';
     }
-    return asMap(jsonDecode(utf8.decode(r.bodyBytes)));
+    if (r.statusCode < 200 || r.statusCode >= 300) {
+      final body = utf8.decode(r.bodyBytes);
+      logError('http', 'GET $path 返回 ${r.statusCode}: $body');
+      throw 'GET $path 返回 ${r.statusCode}: $body';
+    }
+    try {
+      return asMap(jsonDecode(utf8.decode(r.bodyBytes)));
+    } catch (e) {
+      logError('http', 'GET $path 响应解析失败: $e');
+      rethrow;
+    }
   }
 
   Future<Map<String, dynamic>> _post(String path, Object body) async {
@@ -116,21 +127,41 @@ class HttpSyncTransport {
       headers: _headers,
       body: utf8.encode(jsonEncode(body)),
     ));
-    if (r.statusCode == 401) throw '认证失败：token 无效或已过期';
-    if (r.statusCode < 200 || r.statusCode >= 300) {
-      throw 'POST $path 返回 ${r.statusCode}: ${utf8.decode(r.bodyBytes)}';
+    if (r.statusCode == 401) {
+      logError('http', 'POST $path 认证失败（401，token 无效或过期）');
+      throw '认证失败：token 无效或已过期';
     }
-    return asMap(jsonDecode(utf8.decode(r.bodyBytes)));
+    if (r.statusCode < 200 || r.statusCode >= 300) {
+      final respBody = utf8.decode(r.bodyBytes);
+      logError('http', 'POST $path 返回 ${r.statusCode}: $respBody');
+      throw 'POST $path 返回 ${r.statusCode}: $respBody';
+    }
+    try {
+      return asMap(jsonDecode(utf8.decode(r.bodyBytes)));
+    } catch (e) {
+      logError('http', 'POST $path 响应解析失败: $e');
+      rethrow;
+    }
   }
 
   /// 删除请求（备份管理等管理端点）。
   Future<Map<String, dynamic>> _delete(String path) async {
     final r = await _request(() => _client.delete(Uri.parse(_url(path)), headers: _headers));
-    if (r.statusCode == 401) throw '认证失败：token 无效或已过期';
-    if (r.statusCode < 200 || r.statusCode >= 300) {
-      throw 'DELETE $path 返回 ${r.statusCode}: ${utf8.decode(r.bodyBytes)}';
+    if (r.statusCode == 401) {
+      logError('http', 'DELETE $path 认证失败（401，token 无效或过期）');
+      throw '认证失败：token 无效或已过期';
     }
-    return asMap(jsonDecode(utf8.decode(r.bodyBytes)));
+    if (r.statusCode < 200 || r.statusCode >= 300) {
+      final body = utf8.decode(r.bodyBytes);
+      logError('http', 'DELETE $path 返回 ${r.statusCode}: $body');
+      throw 'DELETE $path 返回 ${r.statusCode}: $body';
+    }
+    try {
+      return asMap(jsonDecode(utf8.decode(r.bodyBytes)));
+    } catch (e) {
+      logError('http', 'DELETE $path 响应解析失败: $e');
+      rethrow;
+    }
   }
 
   /// 健康/认证检查。
@@ -306,8 +337,9 @@ class HttpSyncTransport {
           }
           if (shouldStop != null && await shouldStop()) return;
         }
-      } catch (_) {
+      } catch (e) {
         // 断线：循环重连；调用方同时保持轮询作为兜底
+        logWarn('http', 'SSE 连接断开/异常: $e；${retryDelay.inSeconds} 秒后重连');
       }
       await Future.delayed(retryDelay);
     }

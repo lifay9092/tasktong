@@ -51,7 +51,18 @@ impl HttpSyncEngine {
         if cfg.insecure {
             b = b.danger_accept_invalid_certs(true);
         }
-        b.build().map_err(|e| e.to_string())
+        b.build().map_err(|e| {
+            log_error!("http", "创建 HTTP 客户端失败: {e}");
+            e.to_string()
+        })
+    }
+
+    /// 读取错误响应体（截断到 500 字符）并计入日志，便于定位服务端返回的具体错误。
+    async fn error_body(resp: reqwest::Response) -> String {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        let body: String = body.chars().take(500).collect();
+        format!("HTTP {} body={}", status, body)
     }
 
     fn url(cfg: &HttpSyncConfig, path: &str) -> String {
@@ -59,20 +70,35 @@ impl HttpSyncEngine {
     }
 
     pub async fn test_connection(cfg: &HttpSyncConfig) -> Result<String, String> {
+        log_info!("http", "测试连接：GET {} /health", cfg.base_url);
         let client = Self::client(cfg)?;
         let health: Value = client
             .get(Self::url(cfg, "health"))
-            .send().await.map_err(|e| format!("连接健康检查失败: {e}"))?
-            .json().await.map_err(|e| e.to_string())?;
+            .send().await.map_err(|e| {
+                log_error!("http", "连接健康检查失败: {e}");
+                format!("连接健康检查失败: {e}")
+            })?
+            .json().await.map_err(|e| {
+                log_error!("http", "健康检查响应解析失败: {e}");
+                e.to_string()
+            })?;
         let verify: Value = client
             .post(Self::url(cfg, "v1/auth/verify"))
             .header("Authorization", format!("Bearer {}", cfg.token))
             .json(&json!({"token": cfg.token}))
-            .send().await.map_err(|e| format!("验证 token 失败: {e}"))?
-            .json().await.map_err(|e| e.to_string())?;
+            .send().await.map_err(|e| {
+                log_error!("http", "验证 token 请求失败: {e}");
+                format!("验证 token 失败: {e}")
+            })?
+            .json().await.map_err(|e| {
+                log_error!("http", "token 验证响应解析失败: {e}");
+                e.to_string()
+            })?;
         if verify.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            log_error!("http", "token 验证失败：服务端返回 ok != true");
             return Err("token 验证失败".into());
         }
+        log_info!("http", "连接测试成功");
         Ok(format!("连接成功 ✔ 服务端 rev={}", health.get("rev").map(|v| v.to_string()).unwrap_or_default()))
     }
 
@@ -82,11 +108,19 @@ impl HttpSyncEngine {
         let resp = client
             .get(Self::url(cfg, "v1/snapshot"))
             .header("Authorization", format!("Bearer {}", cfg.token))
-            .send().await.map_err(|e| e.to_string())?;
+            .send().await.map_err(|e| {
+                log_error!("http", "拉取快照请求失败: {e}");
+                e.to_string()
+            })?;
         if !resp.status().is_success() {
-            return Err(format!("拉取快照返回 {}", resp.status()));
+            let detail = Self::error_body(resp).await;
+            log_error!("http", "拉取快照失败: {detail}");
+            return Err(format!("拉取快照返回 {detail}"));
         }
-        let data: Value = resp.json().await.map_err(|e| e.to_string())?;
+        let data: Value = resp.json().await.map_err(|e| {
+            log_error!("http", "快照响应解析失败: {e}");
+            e.to_string()
+        })?;
         let parse = |key: &str| -> Result<Vec<Value>, String> {
             Ok(data.get(key).and_then(|v| v.as_array()).cloned().unwrap_or_default())
         };
@@ -126,9 +160,19 @@ impl HttpSyncEngine {
         let resp = client.post(Self::url(cfg, "v1/import"))
             .header("Authorization", format!("Bearer {}", cfg.token))
             .json(&body)
-            .send().await.map_err(|e| e.to_string())?;
-        if !resp.status().is_success() { return Err(format!("导入返回 {}", resp.status())); }
-        let data: Value = resp.json().await.map_err(|e| e.to_string())?;
+            .send().await.map_err(|e| {
+                log_error!("http", "导入请求失败: {e}");
+                e.to_string()
+            })?;
+        if !resp.status().is_success() {
+            let detail = Self::error_body(resp).await;
+            log_error!("http", "导入失败: {detail}");
+            return Err(format!("导入返回 {detail}"));
+        }
+        let data: Value = resp.json().await.map_err(|e| {
+            log_error!("http", "导入响应解析失败: {e}");
+            e.to_string()
+        })?;
         let imported = data.get("imported").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let rev = data.get("server_rev").and_then(|v| v.as_i64()).unwrap_or(0);
         self.store.lock().unwrap().set_server_rev(rev)?;
@@ -145,18 +189,32 @@ impl HttpSyncEngine {
     ) {
         loop {
             if *stop.borrow() || stop.changed().await.is_err() { break; }
-            let since = self.store.lock().unwrap().server_rev().unwrap_or(0);
+            let since = match self.store.lock().unwrap().server_rev() {
+                Ok(v) => v,
+                Err(e) => { log_error!("http", "SSE 读取 server_rev 失败: {e}"); 0 }
+            };
             let url = Self::url(&cfg, &format!("v1/events?since={since}"));
-            let client = match Self::client(&cfg) { Ok(c) => c, Err(_) => {
+            let client = match Self::client(&cfg) { Ok(c) => c, Err(e) => {
+                log_error!("http", "SSE 创建客户端失败: {e}");
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await; continue;
             }};
             let resp = client.get(&url)
                 .header("Authorization", format!("Bearer {}", cfg.token))
                 .header("Accept", "text/event-stream")
                 .send().await;
-            let resp = match resp { Ok(r) if r.status().is_success() => r, _ => {
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await; continue;
-            }};
+            let resp = match resp {
+                Ok(r) if r.status().is_success() => r,
+                Ok(r) => {
+                    let detail = Self::error_body(r).await;
+                    log_warn!("http", "SSE 连接失败: {detail}；5 秒后重连");
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await; continue;
+                }
+                Err(e) => {
+                    log_warn!("http", "SSE 连接异常: {e}；5 秒后重连");
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await; continue;
+                }
+            };
+            log_info!("http", "SSE 已连接，since={since}");
             let mut stream = resp.bytes_stream();
             let mut buf = String::new();
             let mut event = String::new();
@@ -164,7 +222,14 @@ impl HttpSyncEngine {
                 tokio::select! {
                     _ = stop.changed() => { if *stop.borrow() { return; } }
                     chunk = stream.next() => {
-                        let Some(Ok(bytes)) = chunk else { break; };
+                        let Some(chunk) = chunk else {
+                            log_warn!("http", "SSE 连接已断开；5 秒后重连");
+                            break;
+                        };
+                        let bytes = match chunk {
+                            Ok(b) => b,
+                            Err(e) => { log_warn!("http", "SSE 流读取异常: {e}；5 秒后重连"); break; }
+                        };
                         buf.push_str(&String::from_utf8_lossy(&bytes));
                         while let Some(pos) = buf.find('\n') {
                             let line: String = buf.drain(..=pos).collect();
@@ -236,7 +301,10 @@ impl HttpSyncEngine {
                 log_error!("http", "推送返回 HTTP {push_status}");
                 return Err(format!("推送返回 {push_status}"));
             }
-            let data: Value = resp.json().await.map_err(|e| e.to_string())?;
+            let data: Value = resp.json().await.map_err(|e| {
+                log_error!("http", "推送响应解析失败: {e}");
+                e.to_string()
+            })?;
             pushed = data.get("applied").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             server_rev = data.get("server_rev").and_then(|v| v.as_i64()).unwrap_or(server_rev);
             conflicts = data.get("conflicts").and_then(|v| v.as_array())
@@ -324,7 +392,10 @@ impl HttpSyncEngine {
             log_error!("http", "拉取返回 HTTP {pull_status}");
             return Err(format!("拉取返回 {pull_status}"));
         }
-        let data: Value = resp.json().await.map_err(|e| e.to_string())?;
+        let data: Value = resp.json().await.map_err(|e| {
+            log_error!("http", "拉取响应解析失败: {e}");
+            e.to_string()
+        })?;
         let changes = data.get("changes").and_then(|v| v.as_array()).cloned().unwrap_or_default();
         let next_rev = data.get("next_rev").and_then(|v| v.as_i64()).unwrap_or(since);
         log_info!("http", "拉取结果：{} 条变更，since={since} → next_rev={next_rev}", changes.len());
@@ -342,13 +413,19 @@ impl HttpSyncEngine {
             .header("Authorization", format!("Bearer {}", cfg.token))
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| { log_error!("backup", "获取备份列表请求失败: {e}"); e.to_string() })?;
         if !resp.status().is_success() {
-            return Err(format!("获取备份列表返回 {}", resp.status()));
+            let detail = Self::error_body(resp).await;
+            log_error!("backup", "获取备份列表失败: {detail}");
+            return Err(format!("获取备份列表返回 {detail}"));
         }
-        let data: Value = resp.json().await.map_err(|e| e.to_string())?;
+        let data: Value = resp.json().await.map_err(|e| {
+            log_error!("backup", "备份列表响应解析失败: {e}"); e.to_string()
+        })?;
         let backups = data.get("backups").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-        serde_json::from_value(Value::Array(backups)).map_err(|e| e.to_string())
+        serde_json::from_value(Value::Array(backups)).map_err(|e| {
+            log_error!("backup", "备份列表反序列化失败: {e}"); e.to_string()
+        })
     }
 
     pub async fn create_backup(cfg: &HttpSyncConfig) -> Result<BackupInfo, String> {
@@ -357,11 +434,15 @@ impl HttpSyncEngine {
             .header("Authorization", format!("Bearer {}", cfg.token))
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| { log_error!("backup", "立即备份请求失败: {e}"); e.to_string() })?;
         if !resp.status().is_success() {
-            return Err(format!("立即备份返回 {}", resp.status()));
+            let detail = Self::error_body(resp).await;
+            log_error!("backup", "立即备份失败: {detail}");
+            return Err(format!("立即备份返回 {detail}"));
         }
-        resp.json::<BackupInfo>().await.map_err(|e| e.to_string())
+        resp.json::<BackupInfo>().await.map_err(|e| {
+            log_error!("backup", "备份响应解析失败: {e}"); e.to_string()
+        })
     }
 
     pub async fn delete_backup(cfg: &HttpSyncConfig, name: &str) -> Result<(), String> {
@@ -370,9 +451,11 @@ impl HttpSyncEngine {
             .header("Authorization", format!("Bearer {}", cfg.token))
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| { log_error!("backup", "删除备份请求失败: {e}"); e.to_string() })?;
         if !resp.status().is_success() {
-            return Err(format!("删除备份返回 {}", resp.status()));
+            let detail = Self::error_body(resp).await;
+            log_error!("backup", "删除备份 {} 失败: {}", name, detail);
+            return Err(format!("删除备份返回 {detail}"));
         }
         Ok(())
     }

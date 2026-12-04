@@ -82,6 +82,10 @@ async fn auth_middleware(
         .map(|t| t == state.token)
         .unwrap_or(false);
     if !authorized {
+        tracing::warn!(
+            "鉴权失败：method={} path={} has_auth_header={}",
+            req.method(), req.uri().path(), headers.contains_key(header::AUTHORIZATION)
+        );
         return (
             StatusCode::UNAUTHORIZED,
             Json(ErrorResponse {
@@ -109,6 +113,7 @@ async fn verify_handler(
     if body.token == state.token {
         Json(VerifyResponse { ok: true }).into_response()
     } else {
+        tracing::warn!("verify token 失败：提供的 token 与服务端不匹配");
         (
             StatusCode::UNAUTHORIZED,
             Json(ErrorResponse {
@@ -167,6 +172,9 @@ async fn import_handler(
     Json(body): Json<ImportRequest>,
 ) -> Result<Json<ImportResponse>, ApiError> {
     let result = state.store.lock().unwrap().import(&body)?;
+    tracing::info!("import 实体={} → 成功={} server_rev={}",
+        body.tasks.len() + body.directories.len() + body.categories.len() + body.templates.len(),
+        result.imported, result.server_rev);
     if result.imported > 0 {
         state.broadcast_rev(result.server_rev);
     }
@@ -184,15 +192,18 @@ async fn events_handler(
 
     let stream = async_stream::stream! {
         // 1) 补发 since 之后已有的变更（最多 500 条）
-        if let Ok(pull) = { let s = store.lock().unwrap(); s.pull(since, 500) } {
-            for c in pull.changes {
-                let data = serde_json::json!({
-                    "rev": c.rev,
-                    "entity_type": c.entity_type,
-                    "entity_id": c.entity_id,
-                }).to_string();
-                yield Ok(Event::default().event("change").data(data));
+        match { let s = store.lock().unwrap(); s.pull(since, 500) } {
+            Ok(pull) => {
+                for c in pull.changes {
+                    let data = serde_json::json!({
+                        "rev": c.rev,
+                        "entity_type": c.entity_type,
+                        "entity_id": c.entity_id,
+                    }).to_string();
+                    yield Ok(Event::default().event("change").data(data));
+                }
             }
+            Err(e) => tracing::warn!("SSE 补发历史变更失败 since={}: {}", since, e),
         }
         // 2) 持续监听广播
         loop {
@@ -229,7 +240,10 @@ async fn delete_backup_handler(
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<Json<DeleteBackupResponse>, ApiError> {
-    state.backup.delete_backup(&name)?;
+    if let Err(e) = state.backup.delete_backup(&name) {
+        tracing::warn!("删除备份 {} 失败: {}", name, e);
+        return Err(ApiError(e));
+    }
     Ok(Json(DeleteBackupResponse { deleted: name }))
 }
 

@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/legacy.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
+import '../data/app_logger.dart';
 import '../data/http_transport.dart';
 import '../data/local_store.dart';
 import '../data/notification_service.dart';
@@ -292,6 +293,9 @@ class SyncController extends StateNotifier<bool> {
       if (transport == null) return;
       try {
         final result = await transport.syncOnce();
+        if (!result.ok && result.error != null) {
+          logError('sync', 'HTTP 定时拉取失败：${result.error}');
+        }
         if (result.ok && (result.pulled > 0 || result.pushed > 0)) {
           _ref.read(dataVersionProvider.notifier).state++;
           _ref.read(syncStatusProvider.notifier).state =
@@ -324,6 +328,7 @@ class SyncController extends StateNotifier<bool> {
       if (settings.sync.backend == 'http') {
         final transport = await _httpTransport(settings);
         if (transport == null) {
+          logError('sync', '同步失败：未配置 HTTP 服务地址和 token');
           return const SyncResult(error: '请先配置 HTTP 服务地址和 token');
         }
         try {
@@ -346,6 +351,7 @@ class SyncController extends StateNotifier<bool> {
         _ref.read(lastSyncProvider.notifier).state = result.lastSyncAt;
       } else {
         _ref.read(syncStatusProvider.notifier).state = '同步失败';
+        logError('sync', '同步失败：${result.error ?? '未知错误'}');
       }
       return result;
     } finally {
