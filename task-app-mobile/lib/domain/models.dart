@@ -871,6 +871,29 @@ int _daysInMonth(int y, int m) {
 
 /// 由已完成的重复任务生成下一实例：保留内容、重置状态/子任务/完成时间。
 /// 无重复规则或无到期日时返回 null。
+/// 复制任务：保留全部内容（含到期日与重复规则），只重置身份与完成状态。
+/// 子任务 id 全部换新，避免两条任务的子任务 id 冲突。原任务不被修改。
+Task duplicateTask(Task task) {
+  const uuid = Uuid();
+  return task.copyWith(
+    id: uuid.v4(),
+    subtasks: task.subtasks
+        .map((s) => Subtask(
+              id: uuid.v4(),
+              name: s.name,
+              done: false,
+              sortOrder: s.sortOrder,
+              taskId: s.taskId,
+            ))
+        .toList(),
+    status: 'todo',
+    completedAt: null,
+    createdAt: '',
+    updatedAt: '',
+    deleted: false,
+  );
+}
+
 Task? nextOccurrenceTask(Task prev, DateTime now) {
   final recurrence = prev.recurrence;
   final due = prev.dueDate;

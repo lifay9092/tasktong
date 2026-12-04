@@ -293,7 +293,25 @@ class _TaskTile extends ConsumerWidget {
           isScrollControlled: true,
           builder: (_) => TaskDetailSheet(taskId: task.id),
         ),
-        trailing: const Icon(Icons.chevron_right, size: 18),
+        trailing: PopupMenuButton<String>(
+          tooltip: '更多操作',
+          onSelected: (value) async {
+            if (value == 'duplicate') {
+              await ref.read(actionsProvider).saveTask(duplicateTask(task));
+              if (context.mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('已复制任务')));
+              }
+            }
+          },
+          itemBuilder: (_) => [
+            const PopupMenuItem(value: 'duplicate', child: Row(children: [
+              Icon(Icons.copy_all_outlined, size: 18),
+              SizedBox(width: 8),
+              Text('复制任务'),
+            ])),
+          ],
+        ),
       ),
     );
   }
@@ -332,6 +350,11 @@ class _CalendarPanel extends StatelessWidget {
                       size: 20),
                   title: Text(t.name),
                   subtitle: Text(t.dueTime ?? '全天'),
+                  onTap: () => showModalBottomSheet(
+                    context: context,
+                    isScrollControlled: true,
+                    builder: (_) => TaskDetailSheet(taskId: t.id),
+                  ),
                 )),
           ],
         );

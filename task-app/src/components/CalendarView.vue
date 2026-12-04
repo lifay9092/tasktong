@@ -9,6 +9,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'open', task: Task): void
+  (e: 'open-day', date: string): void
   (e: 'move-date', payload: { task: Task; date: string | null }): void
 }>()
 
@@ -142,7 +143,7 @@ function dropToDate(date: string | null) {
         @dragleave="dragOver === cell.date && (dragOver = null)"
         @drop.prevent="dropToDate(cell.date)"
       >
-        <div class="day-num">{{ cell.day }}</div>
+        <div class="day-num" :class="{ clickable: (byDate.get(cell.date) ?? []).length > 0 }" @click.stop="(byDate.get(cell.date) ?? []).length && emit('open-day', cell.date)">{{ cell.day }}</div>
         <div class="chips">
           <div
             v-for="t in (byDate.get(cell.date) ?? []).slice(0, 3)"
@@ -159,9 +160,9 @@ function dropToDate(date: string | null) {
             <span class="chip-name">{{ t.name }}</span>
             <span v-if="t.due_time" class="chip-time">{{ t.due_time.slice(0, 5) }}</span>
           </div>
-          <div v-if="(byDate.get(cell.date) ?? []).length > 3" class="more">
+          <button v-if="(byDate.get(cell.date) ?? []).length > 3" class="more" @click.stop="emit('open-day', cell.date)">
             +{{ (byDate.get(cell.date) ?? []).length - 3 }}
-          </div>
+          </button>
         </div>
       </div>
     </div>
@@ -283,6 +284,17 @@ function dropToDate(date: string | null) {
   color: var(--text-dim);
 }
 
+.day-num.clickable {
+  cursor: pointer;
+  border-radius: 4px;
+  padding: 0 4px;
+}
+
+.day-num.clickable:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
 .cell.today .day-num {
   color: var(--accent);
   font-weight: 700;
@@ -335,9 +347,19 @@ function dropToDate(date: string | null) {
 }
 
 .more {
+  align-self: flex-start;
+  border: none;
+  background: transparent;
   font-size: 10px;
   color: var(--text-dim);
-  padding-left: 4px;
+  padding: 0 4px;
+  cursor: pointer;
+}
+
+.more:hover {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-radius: 4px;
 }
 
 .unscheduled {

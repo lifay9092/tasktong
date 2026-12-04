@@ -10,6 +10,7 @@ import BoardView from './components/BoardView.vue'
 import TrashDialog from './components/TrashDialog.vue'
 import TemplateManager from './components/TemplateManager.vue'
 import SubtaskListDialog from './components/SubtaskListDialog.vue'
+import DayTasksDialog from './components/DayTasksDialog.vue'
 import ConflictDialog from './components/ConflictDialog.vue'
 import NotificationCenter from './components/NotificationCenter.vue'
 import StatsDialog from './components/StatsDialog.vue'
@@ -22,6 +23,7 @@ import * as api from './api'
 import { logError, logInfo } from './logger'
 import { confirmAction, promptText } from './dialog'
 import { applyTheme, cachedTheme, watchSystemTheme, type Theme } from './theme'
+import { duplicateTask } from './taskUtils'
 import type { AppSettings, BackupInfo, Category, ConflictRecord, Directory, GroupBy, Task, Template, ViewMode, ViewPrefs } from './types'
 
 const tasks = ref<Task[]>([])
@@ -67,6 +69,18 @@ const showTrash = ref(false)
 const showTemplates = ref(false)
 // 子任务总览
 const showSubtasks = ref(false)
+// 日历当日任务弹窗
+const openDay = ref<string | null>(null)
+const dayTasks = computed(() =>
+  openDay.value ? visibleTasks.value.filter((t) => t.due_date === openDay.value) : [],
+)
+function openDayDetail(date: string) {
+  openDay.value = date
+}
+function openTaskFromDay(task: Task) {
+  openDay.value = null
+  onOpenTask(task)
+}
 // 同步冲突
 const conflicts = ref<ConflictRecord[]>([])
 const showConflicts = ref(false)
@@ -333,6 +347,14 @@ async function onDrawerRemove(task: Task) {
     await api.deleteTask(task.id)
     openTaskId.value = null
     await reload()
+  })
+}
+
+async function onDuplicate(task: Task) {
+  await guard('复制任务', async () => {
+    const created = await api.upsertTask(duplicateTask(task))
+    await reload()
+    if (created) openTaskId.value = created.id
   })
 }
 
@@ -999,6 +1021,7 @@ function toggleOffset(m: number) {
           :global-offsets="settings?.reminder?.offsets ?? [10]"
           @toggle="onToggle"
           @remove="onRemove"
+          @duplicate="onDuplicate"
           @open="onOpenTask"
           @toggle-select="toggleSelect"
           @reorder="onReorder"
@@ -1008,6 +1031,7 @@ function toggleOffset(m: number) {
           :tasks="visibleTasks"
           :categories="categories"
           @open="onOpenTask"
+          @open-day="openDayDetail"
           @move-date="onCalendarMove"
         />
         <BoardView
@@ -1032,6 +1056,7 @@ function toggleOffset(m: number) {
       @open-task="onOpenLinkedTask"
       @save="onDrawerSave"
       @remove="onDrawerRemove"
+      @duplicate="onDuplicate"
       @template-saved="reload"
       @close="openTaskId = null"
     />
@@ -1058,6 +1083,16 @@ function toggleOffset(m: number) {
       :tasks="tasks"
       @open="(id) => { openTaskId = id; showSubtasks = false }"
       @close="showSubtasks = false"
+    />
+
+    <!-- 日历当日任务 -->
+    <DayTasksDialog
+      v-if="openDay"
+      :date="openDay"
+      :tasks="dayTasks"
+      :categories="categories"
+      @open="openTaskFromDay"
+      @close="openDay = null"
     />
 
     <!-- 模板 -->

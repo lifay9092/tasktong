@@ -17,6 +17,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'save', task: Task): void
   (e: 'remove', task: Task): void
+  (e: 'duplicate', task: Task): void
   (e: 'template-saved'): void
   (e: 'open-task', id: string): void
   (e: 'close'): void
@@ -394,6 +395,7 @@ function doRemove() {
         <button class="danger" @click="doRemove">
           {{ confirmingDelete ? '再点一次确认删除' : '删除任务' }}
         </button>
+        <button @click="emit('duplicate', props.task)">复制任务</button>
         <button @click="saveAsTemplate">存为模板</button>
         <span class="spacer"></span>
         <button class="primary" @click="save({}, true)">保存</button>

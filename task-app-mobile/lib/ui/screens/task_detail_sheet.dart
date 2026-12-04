@@ -218,6 +218,23 @@ class _TaskDetailSheetState extends ConsumerState<TaskDetailSheet> {
                 children: [
                   Expanded(
                     child: OutlinedButton.icon(
+                      icon: const Icon(Icons.copy_all_outlined),
+                      label: const Text('复制任务'),
+                      onPressed: () async {
+                        final messenger = ScaffoldMessenger.of(context);
+                        final navigator = Navigator.of(context);
+                        await ref.read(actionsProvider).saveTask(duplicateTask(_task));
+                        if (mounted) {
+                          messenger.showSnackBar(
+                              const SnackBar(content: Text('已复制任务')));
+                          navigator.pop();
+                        }
+                      },
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: OutlinedButton.icon(
                       icon: const Icon(Icons.playlist_add),
                       label: const Text('存为模板'),
                       onPressed: () async {

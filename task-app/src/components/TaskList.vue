@@ -15,6 +15,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'toggle', task: Task): void
   (e: 'remove', task: Task): void
+  (e: 'duplicate', task: Task): void
   (e: 'open', task: Task): void
   (e: 'toggle-select', task: Task): void
   (e: 'reorder', ids: string[]): void
@@ -206,7 +207,10 @@ function onDrop() {
         </div>
       </div>
 
-      <button v-if="!selectMode" class="remove" title="删除" @click.stop="emit('remove', t)">✕</button>
+      <div class="row-actions">
+        <button v-if="!selectMode" class="duplicate" title="复制任务" @click.stop="emit('duplicate', t)">⧉</button>
+        <button v-if="!selectMode" class="remove" title="删除" @click.stop="emit('remove', t)">✕</button>
+      </div>
     </div>
   </div>
 </template>
@@ -384,6 +388,30 @@ function onDrop() {
 .due.overdue {
   color: var(--danger);
   font-weight: 600;
+}
+
+.row-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.duplicate {
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  padding: 2px 5px;
+  font-size: 14px;
+  opacity: 0;
+}
+
+.item:hover .duplicate {
+  opacity: 1;
+}
+
+.duplicate:hover {
+  color: var(--accent);
+  background: transparent;
 }
 
 .remove {
