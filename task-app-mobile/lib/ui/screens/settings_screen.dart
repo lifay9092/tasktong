@@ -479,6 +479,20 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           ),
           const Divider(height: 32),
           Text('提醒', style: Theme.of(context).textTheme.titleMedium),
+          ListTile(
+            leading: const Icon(Icons.alarm_on),
+            title: const Text('允许设置闹钟与提醒'),
+            subtitle: const Text('授权后提醒可准点触发；未授权也会尽量延迟提醒'),
+            onTap: () async {
+              final messenger = ScaffoldMessenger.of(context);
+              final ok = await ref
+                  .read(notificationServiceProvider)
+                  .requestExactAlarmsManually();
+              if (!mounted) return;
+              messenger.showSnackBar(SnackBar(
+                  content: Text(ok ? '精确闹钟权限已开启' : '未获得精确闹钟权限，将使用普通提醒')));
+            },
+          ),
           SwitchListTile(
             value: _dnd,
             title: const Text('免打扰时段'),
