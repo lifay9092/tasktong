@@ -2,6 +2,9 @@
 .tmp*/
 .zcode/
 
+# 运行时日志
+sync-server/logs/
+
 # 系统文件
 Thumbs.db
 .DS_Store

@@ -1,6 +1,8 @@
 /// 设置页：WebDAV 配置（密码存系统安全存储）、同步、提醒规则、主题、目录/分类/模板管理入口。
 library;
 
+import 'dart:io' show Platform;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -8,6 +10,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import '../../data/http_transport.dart';
 import '../../data/local_store.dart';
 import '../../data/sync_engine.dart';
+import '../../data/update_service.dart';
 import '../../domain/models.dart';
 import '../../state/app_state.dart';
 import '../widgets/common.dart';
@@ -43,6 +46,15 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   List<BackupInfo> _backups = [];
   bool _backupLoading = false;
 
+  // 应用更新
+  final UpdateService _updateService = const UpdateService();
+  String _appVersion = '';
+  AppUpdateInfo? _updateInfo;
+  bool _updateBusy = false;
+  int _downloadReceived = 0;
+  int? _downloadTotal;
+  String _updateMsg = '';
+
   @override
   void initState() {
     super.initState();
@@ -53,8 +65,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     final settings = await ref.read(settingsProvider.future);
     final password = await _storage.read(key: webdavPasswordKey) ?? '';
     final token = await _storage.read(key: httpTokenKey) ?? '';
+    final appVersion = await _updateService.currentVersionFull();
     if (!mounted) return;
     setState(() {
+      _appVersion = appVersion;
       _backend = settings.sync.backend;
       _url.text = settings.webdav.url;
       _username.text = settings.webdav.username;
@@ -280,6 +294,98 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       }
     } finally {
       transport.close();
+    }
+  }
+
+  double get _downloadProgress =>
+      (_downloadTotal != null && _downloadTotal! > 0)
+          ? (_downloadReceived / _downloadTotal!).clamp(0.0, 1.0)
+          : 0.0;
+
+  String _fmtBytes(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
+
+  /// 检查更新：查询 GitHub 最新 Release 并与当前版本比对。
+  Future<void> _checkUpdate() async {
+    if (_updateBusy) return;
+    final messenger = ScaffoldMessenger.of(context);
+    setState(() {
+      _updateBusy = true;
+      _updateMsg = '正在检查更新…';
+    });
+    try {
+      final info = await _updateService.checkForUpdate();
+      if (!mounted) return;
+      setState(() {
+        _updateInfo = info;
+        _updateMsg = info.hasUpdate
+            ? '发现新版本 v${info.latestVersion}'
+            : '已是最新版本（v${info.currentVersion}）';
+      });
+      if (!info.hasUpdate) {
+        messenger.showSnackBar(
+            SnackBar(content: Text('已是最新版本（v${info.currentVersion}）')));
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _updateMsg = '检查更新失败：$e');
+      messenger.showSnackBar(SnackBar(content: Text('检查更新失败：$e')));
+    } finally {
+      if (mounted) setState(() => _updateBusy = false);
+    }
+  }
+
+  /// 下载 APK 并拉起系统安装器。
+  Future<void> _downloadAndInstall() async {
+    final info = _updateInfo;
+    if (_updateBusy || info == null || info.downloadUrl == null) return;
+    final messenger = ScaffoldMessenger.of(context);
+    setState(() {
+      _updateBusy = true;
+      _downloadReceived = 0;
+      _downloadTotal = info.size;
+      _updateMsg = '正在下载更新…';
+    });
+    try {
+      final file = await _updateService.downloadApk(
+        info.downloadUrl!,
+        expectedSize: info.size,
+        onProgress: (received, total) {
+          if (!mounted) return;
+          setState(() {
+            _downloadReceived = received;
+            _downloadTotal = total;
+          });
+        },
+      );
+      if (!mounted) return;
+      setState(() => _updateMsg = '下载完成，正在打开系统安装器…');
+      await _updateService.installApk(file);
+      if (!mounted) return;
+      setState(() => _updateMsg = '已打开系统安装器，请按提示完成安装');
+      messenger.showSnackBar(
+          const SnackBar(content: Text('已打开系统安装器，请按提示完成安装')));
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _updateMsg = '下载/安装失败：$e');
+      messenger.showSnackBar(SnackBar(content: Text('下载/安装失败：$e')));
+    } finally {
+      if (mounted) setState(() => _updateBusy = false);
+    }
+  }
+
+  /// 手动下载兜底：网络拦截自动下载时，用浏览器打开 APK 直链。
+  Future<void> _manualDownload() async {
+    final url = _updateInfo?.downloadUrl ?? _updateInfo?.releasePageUrl;
+    if (url == null) return;
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await _updateService.openInBrowser(url);
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('打开链接失败：$e')));
     }
   }
 
@@ -561,6 +667,87 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             trailing: const Icon(Icons.chevron_right),
             onTap: () => Navigator.pushNamed(context, '/conflicts'),
           ),
+          const Divider(height: 32),
+          Text('关于与更新', style: Theme.of(context).textTheme.titleMedium),
+          ListTile(
+            leading: const Icon(Icons.info_outline),
+            title: const Text('当前版本'),
+            subtitle: Text(_appVersion.isEmpty ? '读取中…' : 'v$_appVersion'),
+          ),
+          if (!Platform.isAndroid)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              child: Text(
+                '应用内自动更新仅支持 Android。iOS 请通过 App Store/TestFlight 更新，桌面端请使用安装包自更新。',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            )
+          else ...[
+            Row(
+              children: [
+                OutlinedButton.icon(
+                  onPressed: _updateBusy ? null : _checkUpdate,
+                  icon: const Icon(Icons.refresh),
+                  label: const Text('检查更新'),
+                ),
+                if (_updateInfo?.hasUpdate == true) ...[
+                  const SizedBox(width: 8),
+                  FilledButton.icon(
+                    onPressed: _updateBusy ? null : _downloadAndInstall,
+                    icon: const Icon(Icons.system_update),
+                    label: const Text('下载并安装'),
+                  ),
+                ],
+              ],
+            ),
+            if (_updateBusy && _downloadTotal != null && _downloadTotal! > 0) ...[
+              const SizedBox(height: 8),
+              LinearProgressIndicator(value: _downloadProgress),
+              const SizedBox(height: 4),
+              Text(
+                '${(_downloadProgress * 100).toStringAsFixed(0)}% · '
+                '${_fmtBytes(_downloadReceived)} / ${_fmtBytes(_downloadTotal!)}',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ],
+            if (_updateMsg.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(_updateMsg,
+                    style: Theme.of(context).textTheme.bodySmall),
+              ),
+            if (_updateInfo?.hasUpdate == true) ...[
+              const SizedBox(height: 8),
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('新版本 v${_updateInfo!.latestVersion}',
+                          style: Theme.of(context).textTheme.titleSmall),
+                      if (_updateInfo!.size != null)
+                        Text('安装包大小：${_fmtBytes(_updateInfo!.size!)}',
+                            style: Theme.of(context).textTheme.bodySmall),
+                      if ((_updateInfo!.notes ?? '').isNotEmpty) ...[
+                        const SizedBox(height: 6),
+                        Text(_updateInfo!.notes!,
+                            style: Theme.of(context).textTheme.bodySmall),
+                      ],
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: TextButton.icon(
+                          onPressed: _updateBusy ? null : _manualDownload,
+                          icon: const Icon(Icons.open_in_browser, size: 18),
+                          label: const Text('手动下载'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ],
           const SizedBox(height: 24),
           FilledButton(onPressed: _save, child: const Text('保存设置')),
         ],
