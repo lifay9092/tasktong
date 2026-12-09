@@ -8,6 +8,16 @@ const host = process.env.TAURI_DEV_HOST;
 export default defineConfig(() => ({
   plugins: [vue()],
 
+  // 多页：主窗口 index.html + 悬浮窗 float.html
+  build: {
+    rollupOptions: {
+      input: {
+        main: 'index.html',
+        float: 'float.html',
+      },
+    },
+  },
+
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //
   // 1. prevent Vite from obscuring rust errors

@@ -321,6 +321,52 @@ impl Default for ReminderConfig {
     }
 }
 
+// ============ 悬浮提醒窗配置 ============
+
+/// 桌面常驻悬浮窗的配置。仅桌面端使用；移动端忽略。
+/// 注意：窗口坐标/尺寸不在此结构内，单独存设备本地 kv（`float_window_state`），
+/// 避免跨设备同步把别的机器窗口位置带过来。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FloatConfig {
+    /// 是否显示悬浮窗
+    #[serde(default)]
+    pub enabled: bool,
+    /// 是否置顶于其他窗口
+    #[serde(default = "default_true")]
+    pub always_on_top: bool,
+    /// 背景不透明度（0.3–1.0，只作用于背景，文字始终清晰）
+    #[serde(default = "default_opacity")]
+    pub opacity: f64,
+    /// 是否显示已过期任务
+    #[serde(default)]
+    pub show_expired: bool,
+    /// 列表最多显示条数
+    #[serde(default = "default_max_items")]
+    pub max_items: u32,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_opacity() -> f64 {
+    0.92
+}
+fn default_max_items() -> u32 {
+    8
+}
+
+impl Default for FloatConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            always_on_top: true,
+            opacity: default_opacity(),
+            show_expired: false,
+            max_items: default_max_items(),
+        }
+    }
+}
+
 // ============ HTTP 单权威源配置 ============
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -344,6 +390,9 @@ pub struct AppSettings {
     pub http: HttpConfig,
     #[serde(default)]
     pub reminder: ReminderConfig,
+    /// 悬浮提醒窗配置（桌面端）
+    #[serde(default)]
+    pub float: FloatConfig,
     /// 全局快捷键（加速器字符串，如 "CmdOrCtrl+Shift+N"；空表示不启用）
     #[serde(default = "default_shortcut")]
     pub shortcut: String,
@@ -361,6 +410,7 @@ impl Default for AppSettings {
             sync: SyncConfig::default(),
             http: HttpConfig::default(),
             reminder: ReminderConfig::default(),
+            float: FloatConfig::default(),
             shortcut: default_shortcut(),
             theme: "system".into(),
             view_prefs: serde_json::json!({}),

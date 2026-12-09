@@ -1,5 +1,6 @@
 mod commands;
 mod db;
+mod float;
 mod http_sync;
 mod log;
 mod models;
@@ -82,13 +83,33 @@ pub fn run() {
 
             // 托盘图标 + 菜单
             setup_tray(app)?;
+
+            // 按设置显示悬浮提醒窗（默认关闭，不打扰）
+            {
+                let cfg = {
+                    let s = store.lock().unwrap();
+                    s.get_settings().map(|x| x.float).unwrap_or_default()
+                };
+                let _ = float::ensure(app.handle(), &store, &cfg);
+            }
             Ok(())
         })
-        // 关闭窗口时最小化到托盘，保持后台提醒
+        // 关闭窗口时最小化到托盘，保持后台提醒；悬浮窗关闭视为关闭该功能
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let _ = window.hide();
+                if window.label() == float::LABEL {
+                    // 记录为关闭，避免重启后又自动出现
+                    if let Some(state) = window.app_handle().try_state::<AppState>() {
+                        let store = state.store.lock().unwrap();
+                        if let Ok(mut s) = store.get_settings() {
+                            s.float.enabled = false;
+                            let _ = store.set_settings(&s);
+                        }
+                    }
+                    let _ = window.app_handle().emit("float-settings-changed", ());
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -132,6 +153,9 @@ pub fn run() {
             commands::mark_notifications_read,
             commands::mark_all_notifications_read,
             commands::clear_notifications,
+            commands::hide_float_window,
+            commands::persist_float_geometry,
+            commands::open_task_in_main,
             commands::write_log,
             commands::get_log_path,
             commands::read_logs,
@@ -143,8 +167,9 @@ pub fn run() {
 /// 托盘：左键点击显示窗口；右键菜单可显示/退出
 fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+    let toggle_float = MenuItem::with_id(app, "float", "显示/隐藏悬浮窗", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &quit])?;
+    let menu = Menu::with_items(app, &[&show, &toggle_float, &quit])?;
 
     let mut builder = TrayIconBuilder::with_id("main-tray")
         .tooltip("任务通")
@@ -152,6 +177,7 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => show_main_window(app),
+            "float" => toggle_float_window(app),
             "quit" => app.exit(0),
             _ => {}
         })
@@ -179,6 +205,24 @@ fn show_main_window(app: &tauri::AppHandle) {
         let _ = w.unminimize();
         let _ = w.set_focus();
     }
+}
+
+/// 托盘菜单：显示/隐藏悬浮窗（翻转 enabled 并持久化）
+fn toggle_float_window(app: &tauri::AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else { return };
+    let (cfg, store) = {
+        let s = state.store.lock().unwrap();
+        match s.get_settings() {
+            Ok(mut set) => {
+                set.float.enabled = !set.float.enabled;
+                let _ = s.set_settings(&set);
+                (set.float, state.store.clone())
+            }
+            Err(_) => return,
+        }
+    };
+    let _ = float::ensure(app, &store, &cfg);
+    let _ = app.emit("float-settings-changed", ());
 }
 
 /// HTTP 单权威源 SSE 监听：收到变更事件立即触发一次完整同步。

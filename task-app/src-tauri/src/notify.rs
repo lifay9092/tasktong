@@ -217,6 +217,7 @@ pub fn spawn(app: AppHandle, store: Arc<Mutex<Store>>) {
                 let s = store.lock().unwrap();
                 scan(&s, now)
             };
+            let had_pending = !pending.is_empty();
 
             for (task_id, kind, name, off) in pending {
                 let body = match kind {
@@ -245,6 +246,11 @@ pub fn spawn(app: AppHandle, store: Arc<Mutex<Store>>) {
                     "task-reminder",
                     serde_json::json!({ "taskId": task_id, "kind": format!("{:?}", kind) }),
                 );
+            }
+
+            // 有任务状态变化时通知各窗口（悬浮窗据此刷新）
+            if had_pending {
+                let _ = app.emit("tasks-changed", ());
             }
 
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;

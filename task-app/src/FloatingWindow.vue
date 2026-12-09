@@ -1,0 +1,393 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { getCurrentWindow } from '@tauri-apps/api/window'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import * as api from './api'
+import type { FloatConfig, Task } from './types'
+
+const win = getCurrentWindow()
+
+const floatCfg = ref<FloatConfig | null>(null)
+const tasks = ref<Task[]>([])
+const now = ref(Date.now())
+const loaded = ref(false)
+
+// ---------- 到期时间解析（无 due_time 视为当天 23:59） ----------
+function parseDueMs(t: Task): number | null {
+  if (!t.due_date) return null
+  const m = /^(\d{1,2}):(\d{2})/.exec(t.due_time ?? '')
+  const hh = m ? m[1].padStart(2, '0') : '23'
+  const mm = m ? m[2] : '59'
+  const ms = new Date(`${t.due_date}T${hh}:${mm}:00`).getTime()
+  return Number.isNaN(ms) ? null : ms
+}
+
+type Level = 'normal' | 'soon' | 'overdue'
+interface Item {
+  task: Task
+  dueMs: number
+  remainText: string
+  level: Level
+}
+
+function fmtSpan(ms: number): string {
+  const totalMin = Math.floor(ms / 60000)
+  if (totalMin < 1) return '不到 1 分钟'
+  if (totalMin < 60) return `${totalMin} 分钟`
+  const h = Math.floor(totalMin / 60)
+  if (h < 24) {
+    const rm = totalMin % 60
+    return rm ? `${h} 小时 ${rm} 分` : `${h} 小时`
+  }
+  const d = Math.floor(h / 24)
+  const rh = h % 24
+  return rh ? `${d} 天 ${rh} 小时` : `${d} 天`
+}
+
+function levelOf(diff: number): Level {
+  if (diff < 0) return 'overdue'
+  if (diff <= 30 * 60000) return 'soon'
+  return 'normal'
+}
+
+/** 全部待提醒项（已过滤 + 按到期时间升序） */
+const items = computed<Item[]>(() => {
+  const showExpired = floatCfg.value?.show_expired ?? false
+  const out: Item[] = []
+  for (const t of tasks.value) {
+    if (t.deleted || t.status === 'done') continue
+    const dueMs = parseDueMs(t)
+    if (dueMs == null) continue
+    const diff = dueMs - now.value
+    const overdue = diff < 0
+    if (overdue && !showExpired) continue
+    if (t.status === 'expired' && !showExpired) continue
+    out.push({
+      task: t,
+      dueMs,
+      remainText: overdue ? `已过期 ${fmtSpan(-diff)}` : `还有 ${fmtSpan(diff)}`,
+      level: levelOf(diff),
+    })
+  }
+  out.sort((a, b) => a.dueMs - b.dueMs)
+  return out
+})
+
+const maxItems = computed(() => {
+  const n = floatCfg.value?.max_items ?? 8
+  return Math.min(50, Math.max(1, n))
+})
+const shown = computed(() => items.value.slice(0, maxItems.value))
+const total = computed(() => items.value.length)
+const overflow = computed(() => Math.max(0, total.value - shown.value.length))
+
+const bgOpacity = computed(() => {
+  const v = floatCfg.value?.opacity ?? 0.92
+  return String(Math.min(1, Math.max(0.3, v)))
+})
+const emptyText = computed(() => (loaded.value ? '暂无待提醒任务' : '加载中…'))
+
+// ---------- 数据加载 ----------
+async function load() {
+  try {
+    const [s, t] = await Promise.all([api.getSettings(), api.listTasks()])
+    floatCfg.value = s.float
+    tasks.value = t
+    loaded.value = true
+  } catch {
+    // 静默：窗口刚创建时后端可能尚未就绪，靠定时器兜底
+  }
+}
+
+// ---------- 交互 ----------
+async function openTask(id: string) {
+  try {
+    await api.openTaskInMain(id)
+  } catch {
+    /* ignore */
+  }
+}
+async function openMain() {
+  try {
+    await api.openTaskInMain('')
+  } catch {
+    /* ignore */
+  }
+}
+async function closeWin() {
+  try {
+    await api.hideFloatWindow()
+  } catch {
+    /* ignore */
+  }
+}
+
+async function startResize(dir: 'West' | 'East' | 'South') {
+  try {
+    await win.startResizeDragging(dir)
+  } catch {
+    /* ignore */
+  }
+}
+
+// ---------- 位置尺寸持久化（防抖） ----------
+let persistTimer: number | undefined
+function schedulePersist() {
+  window.clearTimeout(persistTimer)
+  persistTimer = window.setTimeout(() => {
+    api.persistFloatGeometry().catch(() => {})
+  }, 350)
+}
+
+// ---------- 生命周期 ----------
+let timer: number | undefined
+let unlisteners: UnlistenFn[] = []
+let unMoved: UnlistenFn | undefined
+let unResized: UnlistenFn | undefined
+let unFocus: UnlistenFn | undefined
+
+onMounted(async () => {
+  await load()
+  now.value = Date.now()
+
+  // 每分钟重算剩余时间；同时兜底刷新任务
+  timer = window.setInterval(() => {
+    now.value = Date.now()
+    void load()
+  }, 30000)
+
+  unlisteners.push(
+    await listen('tasks-changed', () => {
+      void load()
+    }),
+    await listen('float-settings-changed', () => {
+      void load()
+    }),
+  )
+  unMoved = await win.onMoved(() => schedulePersist())
+  unResized = await win.onResized(() => schedulePersist())
+  unFocus = await win.onFocusChanged(({ payload }) => {
+    if (payload) {
+      now.value = Date.now()
+      void load()
+    }
+  })
+})
+
+onUnmounted(() => {
+  if (timer) window.clearInterval(timer)
+  if (persistTimer) window.clearTimeout(persistTimer)
+  unlisteners.forEach((u) => u())
+  unMoved?.()
+  unResized?.()
+  unFocus?.()
+})
+</script>
+
+<template>
+  <div class="fw">
+    <div class="fw-bg" :style="{ opacity: bgOpacity }"></div>
+
+    <div class="fw-inner">
+      <header class="fw-bar" data-tauri-drag-region>
+        <span class="fw-logo" data-tauri-drag-region>☁️</span>
+        <span class="fw-title" data-tauri-drag-region>提醒</span>
+        <span v-if="total > 0" class="fw-badge">{{ total }}</span>
+        <span class="fw-spacer" data-tauri-drag-region></span>
+        <button class="fw-btn" title="打开任务通" @mousedown.stop @click="openMain">↗</button>
+        <button class="fw-btn" title="关闭悬浮窗" @mousedown.stop @click="closeWin">✕</button>
+      </header>
+
+      <div class="fw-list">
+        <div v-if="shown.length === 0" class="fw-empty">{{ emptyText }}</div>
+        <div
+          v-for="it in shown"
+          :key="it.task.id"
+          class="fw-item"
+          :class="it.level"
+          :title="it.task.name"
+          @click="openTask(it.task.id)"
+        >
+          <span class="fw-pri" :class="it.task.priority || 'medium'"></span>
+          <span class="fw-name">{{ it.task.name }}</span>
+          <span class="fw-time">{{ it.remainText }}</span>
+        </div>
+        <div v-if="overflow > 0" class="fw-more">还有 {{ overflow }} 项…</div>
+      </div>
+    </div>
+
+    <!-- 缩放热区：左 / 右 / 下 -->
+    <div class="fw-rz rz-w" title="拖动调整宽度" @mousedown.stop.prevent="startResize('West')"></div>
+    <div class="fw-rz rz-e" title="拖动调整宽度" @mousedown.stop.prevent="startResize('East')"></div>
+    <div class="fw-rz rz-s" title="拖动调整高度" @mousedown.stop.prevent="startResize('South')"></div>
+  </div>
+</template>
+
+<style scoped>
+.fw {
+  position: relative;
+  height: 100vh;
+  width: 100vw;
+  border-radius: 12px;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+.fw-bg {
+  position: absolute;
+  inset: 0;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-sizing: border-box;
+  pointer-events: none;
+}
+.fw-inner {
+  position: relative;
+  z-index: 1;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  color: var(--text);
+}
+
+/* 顶部栏（可拖动） */
+.fw-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  cursor: grab;
+  user-select: none;
+  border-bottom: 1px solid var(--border);
+}
+.fw-bar:active {
+  cursor: grabbing;
+}
+.fw-logo {
+  font-size: 13px;
+}
+.fw-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+.fw-badge {
+  font-size: 11px;
+  line-height: 1;
+  padding: 2px 6px;
+  border-radius: 9px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.fw-spacer {
+  flex: 1;
+  align-self: stretch;
+}
+.fw-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 13px;
+  line-height: 1;
+  padding: 3px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.fw-btn:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+/* 列表 */
+.fw-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 6px;
+}
+.fw-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 8px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.fw-item:hover {
+  background: var(--accent-soft);
+}
+.fw-pri {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: #9ca3af;
+}
+.fw-pri.high {
+  background: var(--danger);
+}
+.fw-pri.medium {
+  background: #f59e0b;
+}
+.fw-pri.low {
+  background: #38bdf8;
+}
+.fw-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fw-time {
+  flex: none;
+  font-size: 11px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+.fw-item.soon .fw-time {
+  color: #f59e0b;
+  font-weight: 600;
+}
+.fw-item.overdue .fw-time {
+  color: var(--danger);
+  font-weight: 600;
+}
+.fw-empty {
+  padding: 24px 8px;
+  text-align: center;
+  color: var(--text-dim);
+  font-size: 12px;
+}
+.fw-more {
+  padding: 6px 8px;
+  font-size: 11px;
+  color: var(--text-dim);
+  text-align: center;
+}
+
+/* 缩放热区 */
+.fw-rz {
+  position: absolute;
+  z-index: 5;
+}
+.rz-w,
+.rz-e {
+  top: 0;
+  bottom: 0;
+  width: 6px;
+  cursor: ew-resize;
+}
+.rz-w {
+  left: 0;
+}
+.rz-e {
+  right: 0;
+}
+.rz-s {
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 6px;
+  cursor: ns-resize;
+}
+</style>

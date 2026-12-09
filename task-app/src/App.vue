@@ -220,17 +220,25 @@ onMounted(async () => {
   unlistenFocus = await listen('focus-quick-add', () => {
     quickAdd.value?.focus()
   })
+  // 悬浮窗点击任务：刷新后打开对应任务详情
+  unlistenOpenTask = await listen('open-task', async (e) => {
+    const id = (e.payload as { id?: string } | null)?.id
+    await reload()
+    if (id) openTaskId.value = id
+  })
 })
 
 let unlistenReminder: (() => void) | undefined
 let unlistenSystemTheme: (() => void) | undefined
 let unlistenFocus: (() => void) | undefined
+let unlistenOpenTask: (() => void) | undefined
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onKey)
   unlistenReminder?.()
   unlistenSystemTheme?.()
   unlistenFocus?.()
+  unlistenOpenTask?.()
 })
 
 // ---------- 视图偏好 ----------
@@ -553,7 +561,50 @@ const resyncMsg = ref('')
 const httpTokenDraft = ref('')
 const logFilePath = ref<string | null>(null)
 
-function openSettings() {
+// 设置分类导航：点击定位到对应分组，滚动时高亮当前分组
+const settingsPane = ref<HTMLElement | null>(null)
+const activeCat = ref('sync')
+const settingCats = [
+  { id: 'sync', label: '同步与云端', icon: '☁️' },
+  { id: 'shortcut', label: '全局快捷键', icon: '⌨️' },
+  { id: 'appearance', label: '外观', icon: '🎨' },
+  { id: 'reminder', label: '提醒规则', icon: '⏰' },
+  { id: 'float', label: '悬浮提醒窗', icon: '🪟' },
+  { id: 'about', label: '备份与更新', icon: '💾' },
+]
+
+/** 点击分类：把右侧内容滚动到对应分组顶部 */
+function scrollToCat(id: string) {
+  const pane = settingsPane.value
+  const el = document.getElementById('cat-' + id)
+  if (pane && el) {
+    const top = el.getBoundingClientRect().top - pane.getBoundingClientRect().top + pane.scrollTop
+    pane.scrollTo({ top, behavior: 'smooth' })
+  }
+  activeCat.value = id
+}
+
+/** 滚动内容区时，依据分组相对位置更新高亮分类 */
+function onSettingsScroll() {
+  const pane = settingsPane.value
+  if (!pane) return
+  const paneTop = pane.getBoundingClientRect().top
+  let current = settingCats[0].id
+  for (const c of settingCats) {
+    const el = document.getElementById('cat-' + c.id)
+    if (!el) continue
+    if (el.getBoundingClientRect().top - paneTop <= 24) current = c.id
+  }
+  activeCat.value = current
+}
+
+async function openSettings() {
+  // 从后端刷新一次设置，避免悬浮窗关闭后本地内存里的 float.enabled 过期
+  try {
+    settings.value = await api.getSettings()
+  } catch {
+    /* 读不到就用内存里的 */
+  }
   draft.value = settings.value
     ? JSON.parse(JSON.stringify(settings.value))
       : {
@@ -567,10 +618,18 @@ function openSettings() {
           dnd_start: '22:00',
           dnd_end: '08:00',
         },
+        float: {
+          enabled: false,
+          always_on_top: true,
+          opacity: 0.92,
+          show_expired: false,
+          max_items: 8,
+        },
         shortcut: 'CmdOrCtrl+Shift+N',
         theme: 'system',
         view_prefs: {},
       }
+  activeCat.value = 'sync'
   testResult.value = ''
   httpTokenDraft.value = ''
   shortcutDraft.value = draft.value?.shortcut ?? ''
@@ -1193,9 +1252,26 @@ function toggleOffset(m: number) {
 
     <!-- 设置弹窗 -->
     <div v-if="showSettings" class="modal-mask" @click.self="closeSettings">
-      <div v-if="draft" class="modal">
-        <h3>设置</h3>
+      <div v-if="draft" class="modal settings-modal">
+        <div class="settings-header">
+          <h3>设置</h3>
+          <button class="settings-close" title="关闭" @click="closeSettings">✕</button>
+        </div>
 
+        <div class="settings-body">
+          <nav class="settings-nav">
+            <button
+              v-for="c in settingCats"
+              :key="c.id"
+              :class="{ active: activeCat === c.id }"
+              @click="scrollToCat(c.id)"
+            >
+              <span class="nav-ico">{{ c.icon }}</span>{{ c.label }}
+            </button>
+          </nav>
+
+          <div ref="settingsPane" class="settings-pane" @scroll.passive="onSettingsScroll">
+        <div id="cat-sync" class="set-group">
         <section>
           <h4>同步后端</h4>
           <label>后端
@@ -1275,7 +1351,9 @@ function toggleOffset(m: number) {
             <span class="test-result">{{ resyncMsg }}</span>
           </div>
         </section>
+        </div>
 
+        <div id="cat-shortcut" class="set-group">
         <section>
           <h4>全局快捷键</h4>
           <div class="row">
@@ -1295,7 +1373,9 @@ function toggleOffset(m: number) {
           <div class="test-result">{{ shortcutMsg }}</div>
           <div class="field-hint">点「录制」后按下组合键（需含 Ctrl/Alt/Shift 之一），自动生成；留空关闭。可从任意位置唤出窗口并聚焦输入框。</div>
         </section>
+        </div>
 
+        <div id="cat-appearance" class="set-group">
         <section>
           <h4>外观</h4>
           <label>主题
@@ -1306,7 +1386,9 @@ function toggleOffset(m: number) {
             </select>
           </label>
         </section>
+        </div>
 
+        <div id="cat-reminder" class="set-group">
         <section>
           <h4>提醒规则</h4>
           <label class="check">
@@ -1341,7 +1423,38 @@ function toggleOffset(m: number) {
             <span class="field-hint">支持跨午夜（如 22:00 – 08:00）</span>
           </div>
         </section>
+        </div>
 
+        <div id="cat-float" class="set-group">
+        <section v-if="draft.float">
+          <h4>悬浮提醒窗（桌面）</h4>
+          <div class="field-hint">在桌面上常驻一个小窗口，实时显示临近到期的任务；点击任务可回到主窗口查看详情。</div>
+          <label class="check">
+            <input v-model="draft.float.enabled" type="checkbox" />
+            <span>显示悬浮窗</span>
+          </label>
+          <label class="check">
+            <input v-model="draft.float.always_on_top" type="checkbox" :disabled="!draft.float.enabled" />
+            <span>悬浮在其他窗口之上</span>
+          </label>
+          <label class="check">
+            <input v-model="draft.float.show_expired" type="checkbox" :disabled="!draft.float.enabled" />
+            <span>显示已过期任务</span>
+          </label>
+          <div class="row">
+            <label class="dnd-time">背景不透明度
+              <input v-model.number="draft.float.opacity" type="range" min="0.3" max="1" step="0.02" :disabled="!draft.float.enabled" />
+            </label>
+            <span class="field-hint">{{ Math.round(draft.float.opacity * 100) }}%</span>
+          </div>
+          <label>显示任务数量上限
+            <input v-model.number="draft.float.max_items" type="number" min="1" max="50" :disabled="!draft.float.enabled" />
+          </label>
+          <div class="field-hint">按到期时间排序，剩余时间越短越靠前。拖动顶部栏移动，拖动左/右/下边缘调整大小；位置与尺寸会自动记住，重启沿用。</div>
+        </section>
+        </div>
+
+        <div id="cat-about" class="set-group">
         <section v-if="draft.sync?.backend === 'http'">
           <h4>备份管理（服务端）</h4>
           <div class="field-hint">服务端每天自动备份一次，仅保留最近 30 天。备份可在此查看或删除。</div>
@@ -1386,8 +1499,11 @@ function toggleOffset(m: number) {
             </button>
           </div>
         </section>
+        </div>
+          </div>
+        </div>
 
-        <div class="modal-actions">
+        <div class="settings-footer">
           <button @click="closeSettings">取消</button>
           <button class="primary" @click="saveSettings">保存</button>
         </div>
@@ -1828,5 +1944,104 @@ function toggleOffset(m: number) {
   justify-content: flex-end;
   gap: 10px;
   margin-top: 20px;
+}
+
+/* ---------- 设置弹窗：左侧分类导航 + 右侧内容 ---------- */
+.modal.settings-modal {
+  width: 720px;
+  max-width: 92vw;
+  height: 560px;
+  max-height: 86vh;
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.settings-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px 20px 12px;
+}
+.settings-header h3 {
+  margin: 0;
+}
+.settings-close {
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 14px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.settings-close:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.settings-body {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+  border-top: 1px solid var(--border);
+}
+.settings-nav {
+  width: 152px;
+  flex: none;
+  padding: 10px 8px;
+  overflow-y: auto;
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.settings-nav button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.settings-nav button:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.settings-nav button.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+.nav-ico {
+  font-size: 13px;
+  flex: none;
+}
+.settings-pane {
+  flex: 1;
+  overflow-y: auto;
+  padding: 4px 20px 18px;
+  scroll-behavior: smooth;
+}
+.set-group {
+  padding: 4px 0 12px;
+  scroll-margin-top: 8px;
+}
+.set-group + .set-group {
+  border-top: 1px dashed var(--border);
+}
+.set-group > section:first-child h4 {
+  margin-top: 8px;
+}
+.settings-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 12px 20px;
+  border-top: 1px solid var(--border);
 }
 </style>

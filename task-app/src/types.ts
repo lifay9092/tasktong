@@ -112,11 +112,22 @@ export interface ReminderConfig {
   dnd_end: string
 }
 
+/** 桌面常驻悬浮提醒窗配置（仅桌面端；窗口位置尺寸另存本机，不在此） */
+export interface FloatConfig {
+  enabled: boolean
+  always_on_top: boolean
+  /** 背景不透明度 0.3–1.0（只作用于背景，文字始终清晰） */
+  opacity: number
+  show_expired: boolean
+  max_items: number
+}
+
 export interface AppSettings {
   webdav: WebdavConfig
   sync: SyncConfig
   http: HttpConfig
   reminder: ReminderConfig
+  float: FloatConfig
   /** 全局快捷键（加速器字符串，空=不启用） */
   shortcut: string
   theme: string

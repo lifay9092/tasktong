@@ -97,3 +97,8 @@ export const clearNotifications = () => call<null>('clear_notifications')
 
 // ---- 日志 ----
 export { getLogPath, readLogs } from './logger'
+
+// ---- 悬浮提醒窗 ----
+export const hideFloatWindow = () => call<null>('hide_float_window')
+export const persistFloatGeometry = () => call<null>('persist_float_geometry')
+export const openTaskInMain = (id: string) => call<null>('open_task_in_main', { id })

@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use tauri::State;
+use tauri::{AppHandle, Emitter, State, WebviewWindow};
 
 use crate::db::Store;
 use crate::{log_error, log_info};
@@ -30,6 +30,11 @@ type R<T> = Result<ApiResponse<T>, String>;
 
 fn ok<T>(data: T) -> R<T> {
     Ok(ApiResponse::ok(data))
+}
+
+/// 数据变更后通知所有窗口（悬浮窗据此刷新列表）
+fn emit_tasks_changed(app: &AppHandle) {
+    let _ = app.emit("tasks-changed", ());
 }
 
 // ==================== 读取 ====================
@@ -82,7 +87,7 @@ pub fn get_counts(state: State<'_, AppState>) -> R<(i64, i64, i64)> {
 // ==================== 写入 ====================
 
 #[tauri::command]
-pub fn upsert_task(state: State<'_, AppState>, task: Task) -> R<Task> {
+pub fn upsert_task(app: AppHandle, state: State<'_, AppState>, task: Task) -> R<Task> {
     let store = state.store.lock().unwrap();
     // 记录改前状态：重复任务"非 done → done"时需生成下一周期实例
     let prev_status = store.get_task(&task.id).ok().flatten().map(|t| t.status);
@@ -95,6 +100,7 @@ pub fn upsert_task(state: State<'_, AppState>, task: Task) -> R<Task> {
             spawn_next_occurrence(&store, &saved);
         }
     }
+    emit_tasks_changed(&app);
     ok(saved)
 }
 
@@ -121,10 +127,13 @@ fn spawn_next_occurrence(store: &Store, done: &Task) {
 }
 
 #[tauri::command]
-pub fn delete_task(state: State<'_, AppState>, id: String) -> R<()> {
+pub fn delete_task(app: AppHandle, state: State<'_, AppState>, id: String) -> R<()> {
     let store = state.store.lock().unwrap();
     match store.delete_task(&id) {
-        Ok(v) => ok(v),
+        Ok(v) => {
+            emit_tasks_changed(&app);
+            ok(v)
+        }
         Err(e) => Ok(ApiResponse::err(e)),
     }
 }
@@ -150,28 +159,37 @@ pub fn list_deleted_tasks(state: State<'_, AppState>) -> R<Vec<Task>> {
 }
 
 #[tauri::command]
-pub fn restore_task(state: State<'_, AppState>, id: String) -> R<Task> {
+pub fn restore_task(app: AppHandle, state: State<'_, AppState>, id: String) -> R<Task> {
     let store = state.store.lock().unwrap();
     match store.restore_task(&id) {
-        Ok(v) => ok(v),
+        Ok(v) => {
+            emit_tasks_changed(&app);
+            ok(v)
+        }
         Err(e) => Ok(ApiResponse::err(e)),
     }
 }
 
 #[tauri::command]
-pub fn purge_task(state: State<'_, AppState>, id: String) -> R<()> {
+pub fn purge_task(app: AppHandle, state: State<'_, AppState>, id: String) -> R<()> {
     let store = state.store.lock().unwrap();
     match store.purge_task(&id) {
-        Ok(v) => ok(v),
+        Ok(v) => {
+            emit_tasks_changed(&app);
+            ok(v)
+        }
         Err(e) => Ok(ApiResponse::err(e)),
     }
 }
 
 #[tauri::command]
-pub fn empty_trash(state: State<'_, AppState>) -> R<usize> {
+pub fn empty_trash(app: AppHandle, state: State<'_, AppState>) -> R<usize> {
     let store = state.store.lock().unwrap();
     match store.empty_trash() {
-        Ok(v) => ok(v),
+        Ok(v) => {
+            emit_tasks_changed(&app);
+            ok(v)
+        }
         Err(e) => Ok(ApiResponse::err(e)),
     }
 }
@@ -186,23 +204,30 @@ pub fn upsert_category(state: State<'_, AppState>, cat: Category) -> R<Category>
 }
 
 #[tauri::command]
-pub fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> R<()> {
-    let store = state.store.lock().unwrap();
+pub fn save_settings(app: AppHandle, state: State<'_, AppState>, settings: AppSettings) -> R<()> {
     // 地址/数据目录变化 → 同步游标归零，保证数据会重新推送到新位置
-    let endpoint_changed = match store.get_settings() {
-        Ok(old) => {
-            old.webdav.url.trim_end_matches('/') != settings.webdav.url.trim_end_matches('/')
-                || old.webdav.dir.trim_matches('/') != settings.webdav.dir.trim_matches('/')
-        }
-        Err(_) => false,
-    };
-    match store.set_settings(&settings) {
-        Ok(()) => {
-            if endpoint_changed {
-                if let Err(e) = store.reset_sync_cursor() {
-                    return Ok(ApiResponse::err(e));
-                }
+    let result = {
+        let store = state.store.lock().unwrap();
+        let endpoint_changed = match store.get_settings() {
+            Ok(old) => {
+                old.webdav.url.trim_end_matches('/') != settings.webdav.url.trim_end_matches('/')
+                    || old.webdav.dir.trim_matches('/') != settings.webdav.dir.trim_matches('/')
             }
+            Err(_) => false,
+        };
+        let r = store.set_settings(&settings);
+        if r.is_ok() && endpoint_changed {
+            if let Err(e) = store.reset_sync_cursor() {
+                return Ok(ApiResponse::err(e));
+            }
+        }
+        r
+    };
+    // 锁已释放，按最新设置应用悬浮窗（显隐/置顶）
+    match result {
+        Ok(()) => {
+            let _ = crate::float::ensure(&app, &state.store, &settings.float);
+            let _ = app.emit("float-settings-changed", ());
             ok(())
         }
         Err(e) => Ok(ApiResponse::err(e)),
@@ -619,4 +644,39 @@ pub fn get_log_path() -> Option<String> {
 #[tauri::command]
 pub fn read_logs(max_lines: usize) -> Vec<String> {
     crate::log::read_recent(max_lines)
+}
+
+// ==================== 悬浮提醒窗 ====================
+
+/// 隐藏悬浮窗（悬浮窗右上角关闭按钮调用）。同时把 enabled 置为 false，
+/// 避免下次启动又自动出现；改回显示走设置里的开关。
+#[tauri::command]
+pub fn hide_float_window(app: AppHandle, state: State<'_, AppState>) -> R<()> {
+    {
+        let store = state.store.lock().unwrap();
+        if let Ok(mut s) = store.get_settings() {
+            s.float.enabled = false;
+            let _ = store.set_settings(&s);
+        }
+    }
+    let _ = crate::float::hide(&app);
+    let _ = app.emit("float-settings-changed", ());
+    ok(())
+}
+
+/// 持久化悬浮窗当前位置尺寸（前端在 move/resize 结束时防抖调用）。
+#[tauri::command]
+pub fn persist_float_geometry(window: WebviewWindow, state: State<'_, AppState>) -> R<()> {
+    let store = state.store.lock().unwrap();
+    match crate::float::persist_geometry(&window, &store) {
+        Ok(()) => ok(()),
+        Err(e) => Ok(ApiResponse::err(e)),
+    }
+}
+
+/// 从悬浮窗点击任务：唤起主窗口并打开该任务详情。
+#[tauri::command]
+pub fn open_task_in_main(app: AppHandle, id: String) -> R<()> {
+    crate::float::open_task_in_main(&app, &id);
+    ok(())
 }
