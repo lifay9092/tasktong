@@ -870,6 +870,8 @@ const updateDownloadUrl = ref('')
 const updateBusy = ref(false)
 const updateMsg = ref('')
 const downloadTotal = ref(0)
+/** 已累计下载字节数（chunkLength 是每块的增量，必须累加） */
+let downloadReceived = 0
 
 async function loadAppVersion() {
   try {
@@ -937,13 +939,23 @@ async function doInstallUpdate() {
   }
   const runDownload = () =>
     update.downloadAndInstall((event) => {
-      if (event.event === 'Started' && event.data.contentLength) {
-        downloadTotal.value = event.data.contentLength
+      if (event.event === 'Started') {
+        // 每次下载（含重试）开始时重置累计值
+        downloadTotal.value = event.data.contentLength ?? 0
+        downloadReceived = 0
+        updateMsg.value = '正在下载更新… 0%'
       } else if (event.event === 'Progress') {
-        const pct = downloadTotal.value
-          ? Math.round((event.data.chunkLength / downloadTotal.value) * 100)
-          : 0
-        updateMsg.value = `正在下载更新… ${pct}%`
+        // chunkLength 为本块新增字节，需累加才是已下载总量
+        downloadReceived += event.data.chunkLength
+        if (downloadTotal.value > 0) {
+          const pct = Math.min(100, Math.round((downloadReceived / downloadTotal.value) * 100))
+          updateMsg.value = `正在下载更新… ${pct}%`
+        } else {
+          // 服务端未返回 Content-Length（分块传输/代理）时，退化为显示已下载体积
+          updateMsg.value = `正在下载更新… ${(downloadReceived / 1048576).toFixed(1)} MB`
+        }
+      } else if (event.event === 'Finished') {
+        updateMsg.value = '下载完成，正在安装…'
       }
     }, downloadOptions)
   try {
