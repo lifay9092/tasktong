@@ -11,6 +11,23 @@ const floatCfg = ref<FloatConfig | null>(null)
 const tasks = ref<Task[]>([])
 const now = ref(Date.now())
 const loaded = ref(false)
+/** 正在提交完成的任务 id（禁用按钮、防重复点击） */
+const completing = ref<Set<string>>(new Set())
+/** 底部短暂提示（如完成失败） */
+const flashMsg = ref('')
+let flashTimer: number | undefined
+
+function setCompleting(id: string, on: boolean) {
+  const s = new Set(completing.value)
+  if (on) s.add(id)
+  else s.delete(id)
+  completing.value = s
+}
+function flash(text: string) {
+  flashMsg.value = text
+  window.clearTimeout(flashTimer)
+  flashTimer = window.setTimeout(() => (flashMsg.value = ''), 1600)
+}
 
 // ---------- 到期时间解析（无 due_time 视为当天 23:59） ----------
 function parseDueMs(t: Task): number | null {
@@ -107,6 +124,24 @@ async function openTask(id: string) {
     /* ignore */
   }
 }
+/** 快速完成：乐观移除该行，失败回滚并提示 */
+async function completeTask(task: Task) {
+  const id = task.id
+  if (completing.value.has(id)) return
+  setCompleting(id, true)
+  const idx = tasks.value.findIndex((t) => t.id === id)
+  const removed = idx >= 0 ? tasks.value.splice(idx, 1)[0] : null
+  try {
+    await api.completeTask(id)
+  } catch {
+    // 回滚到原位置并兜底刷新
+    if (removed) tasks.value.splice(idx < 0 ? 0 : idx, 0, removed)
+    flash('完成失败，请重试')
+    void load()
+  } finally {
+    setCompleting(id, false)
+  }
+}
 async function openMain() {
   try {
     await api.openTaskInMain('')
@@ -177,6 +212,7 @@ onMounted(async () => {
 onUnmounted(() => {
   if (timer) window.clearInterval(timer)
   if (persistTimer) window.clearTimeout(persistTimer)
+  if (flashTimer) window.clearTimeout(flashTimer)
   unlisteners.forEach((u) => u())
   unMoved?.()
   unResized?.()
@@ -211,10 +247,20 @@ onUnmounted(() => {
           <span class="fw-pri" :class="it.task.priority || 'medium'"></span>
           <span class="fw-name">{{ it.task.name }}</span>
           <span class="fw-time">{{ it.remainText }}</span>
+          <button
+            class="fw-done"
+            :class="{ busy: completing.has(it.task.id) }"
+            title="完成"
+            :disabled="completing.has(it.task.id)"
+            @mousedown.stop
+            @click.stop="completeTask(it.task)"
+          >✓</button>
         </div>
         <div v-if="overflow > 0" class="fw-more">还有 {{ overflow }} 项…</div>
       </div>
     </div>
+
+    <div v-if="flashMsg" class="fw-flash">{{ flashMsg }}</div>
 
     <!-- 缩放热区：左 / 右 / 下 -->
     <div class="fw-rz rz-w" title="拖动调整宽度" @mousedown.stop.prevent="startResize('West')"></div>
@@ -352,6 +398,52 @@ onUnmounted(() => {
   color: var(--danger);
   font-weight: 600;
 }
+
+/* 快速完成按钮（悬停显示） */
+.fw-done {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1.5px solid var(--border);
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 11px;
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s, border-color 0.12s, color 0.12s, background 0.12s;
+}
+.fw-item:hover .fw-done {
+  opacity: 1;
+}
+.fw-done:hover {
+  border-color: #22c55e;
+  color: #22c55e;
+  background: rgba(34, 197, 94, 0.12);
+}
+.fw-done.busy {
+  opacity: 0.45;
+  cursor: default;
+}
+.fw-flash {
+  position: absolute;
+  left: 50%;
+  bottom: 10px;
+  transform: translateX(-50%);
+  z-index: 6;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.72);
+  color: #fff;
+  font-size: 11px;
+  pointer-events: none;
+}
+
 .fw-empty {
   padding: 24px 8px;
   text-align: center;

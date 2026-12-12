@@ -119,6 +119,7 @@ pub fn run() {
             commands::get_settings,
             commands::get_counts,
             commands::upsert_task,
+            commands::complete_task,
             commands::delete_task,
             commands::upsert_directory,
             commands::upsert_category,

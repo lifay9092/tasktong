@@ -42,6 +42,7 @@ export const getCounts = () => call<[number, number, number]>('get_counts')
 
 // ---- 写入 ----
 export const upsertTask = (task: Partial<Task>) => call<Task>('upsert_task', { task })
+export const completeTask = (id: string) => call<Task>('complete_task', { id })
 export const deleteTask = (id: string) => call<null>('delete_task', { id })
 export const upsertDirectory = (dir: Partial<Directory>) =>
   call<Directory>('upsert_directory', { dir })

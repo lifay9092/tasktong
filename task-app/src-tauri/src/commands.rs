@@ -126,6 +126,31 @@ fn spawn_next_occurrence(store: &Store, done: &Task) {
     }
 }
 
+/// 悬浮窗等处的「快速完成」：按 id 读取数据库最新任务后置为已完成。
+/// 直接读 DB 现状再更新，避免前端用旧快照整条覆盖导致并发丢改动（upsert_task 是整条替换）。
+/// 幂等：任务不存在/已删除/已完成时直接返回，不产生副作用。
+#[tauri::command]
+pub fn complete_task(app: AppHandle, state: State<'_, AppState>, id: String) -> R<Task> {
+    let store = state.store.lock().unwrap();
+    let mut task = match store.get_task(&id) {
+        Ok(Some(t)) => t,
+        Ok(None) => return Ok(ApiResponse::err("任务不存在")),
+        Err(e) => return Ok(ApiResponse::err(e)),
+    };
+    if task.deleted || task.status == TaskStatus::Done {
+        return ok(task);
+    }
+    task.status = TaskStatus::Done;
+    let saved = match store.upsert_task(task) {
+        Ok(v) => v,
+        Err(e) => return Ok(ApiResponse::err(e)),
+    };
+    // 重复任务完成时滚动生成下一周期实例（与主窗口完成行为一致）
+    spawn_next_occurrence(&store, &saved);
+    emit_tasks_changed(&app);
+    ok(saved)
+}
+
 #[tauri::command]
 pub fn delete_task(app: AppHandle, state: State<'_, AppState>, id: String) -> R<()> {
     let store = state.store.lock().unwrap();

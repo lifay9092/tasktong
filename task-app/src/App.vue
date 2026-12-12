@@ -34,6 +34,37 @@ const settings = ref<AppSettings | null>(null)
 const selectedDir = ref<string | null>(null)
 const loading = ref(false)
 const syncMsg = ref('')
+type StatusKind = 'info' | 'success' | 'error'
+/** 顶栏状态语义（用于配色） */
+const statusKind = ref<StatusKind>('info')
+let statusTimer: number | undefined
+/** 瞬时提示（用于展示完整错误详情等），几秒后自动消失 */
+const toast = ref<{ text: string; kind: 'error' | 'info' } | null>(null)
+let toastTimer: number | undefined
+
+/** 更新顶栏短状态；autoClearMs > 0 时到点自动清空 */
+function setStatus(text: string, kind: StatusKind = 'info', autoClearMs = 0) {
+  syncMsg.value = text
+  statusKind.value = kind
+  window.clearTimeout(statusTimer)
+  if (autoClearMs > 0) {
+    statusTimer = window.setTimeout(() => {
+      syncMsg.value = ''
+      statusKind.value = 'info'
+    }, autoClearMs)
+  }
+}
+/** 弹出瞬时提示条 */
+function showToast(text: string, kind: 'error' | 'info' = 'error') {
+  toast.value = { text, kind }
+  window.clearTimeout(toastTimer)
+  toastTimer = window.setTimeout(() => (toast.value = null), kind === 'error' ? 8000 : 3000)
+}
+/** 统一错误上报：顶栏只显示短状态，完整详情走 toast（日志由调用方记录） */
+function reportError(short: string, detail: string) {
+  setStatus(short, 'error')
+  showToast(detail, 'error')
+}
 
 // 任务详情抽屉 / 分类管理
 const openTaskId = ref<string | null>(null)
@@ -191,7 +222,7 @@ async function reload() {
   } catch (e) {
     console.error('读取本地数据失败', e)
     logError('data', `读取本地数据失败：${e instanceof Error ? e.message : e}`)
-    syncMsg.value = String(e)
+    reportError('数据读取失败', String(e))
   } finally {
     loading.value = false
   }
@@ -239,6 +270,8 @@ onUnmounted(() => {
   unlistenSystemTheme?.()
   unlistenFocus?.()
   unlistenOpenTask?.()
+  window.clearTimeout(statusTimer)
+  window.clearTimeout(toastTimer)
 })
 
 // ---------- 视图偏好 ----------
@@ -307,7 +340,7 @@ async function guard(label: string, fn: () => Promise<void>) {
   } catch (e) {
     console.error(label, e)
     logError('task', `${label}失败：${e instanceof Error ? e.message : e}`)
-    syncMsg.value = `${label}失败：${e instanceof Error ? e.message : e}`
+    reportError(`${label}失败`, `${label}失败：${e instanceof Error ? e.message : e}`)
   }
 }
 
@@ -324,9 +357,9 @@ async function onCreate(task: Partial<Task>) {
     await reload()
     // 若新任务被当前筛选/目录挡住，明确告知用户（避免误以为"没创建成功"）
     if (created && !visibleTasks.value.some((t) => t.id === created.id)) {
-      syncMsg.value = `已创建「${created.name}」，但被当前筛选或目录隐藏`
+      setStatus(`已创建「${created.name}」，但被当前筛选或目录隐藏`, 'info', 5000)
     } else {
-      syncMsg.value = ''
+      setStatus(created ? `已创建「${created.name}」` : '', 'success', 2500)
     }
   })
 }
@@ -392,7 +425,7 @@ async function onCalendarMove(payload: { task: Task; date: string | null }) {
   await guard('日历改期', async () => {
     await api.upsertTask({ ...payload.task, due_date: payload.date })
     await reload()
-    syncMsg.value = payload.date ? `已将「${payload.task.name}」改期到 ${payload.date}` : `已取消「${payload.task.name}」的排期`
+    setStatus(payload.date ? `已将「${payload.task.name}」改期到 ${payload.date}` : `已取消「${payload.task.name}」的排期`, 'success', 3000)
   })
 }
 
@@ -418,7 +451,7 @@ async function onReorder(visibleIds: string[]) {
       await api.upsertTask({ ...t, sort_order: i })
     }
     await reload()
-    syncMsg.value = writes.length ? `顺序已保存（${writes.length} 条）` : '顺序未变化'
+    setStatus(writes.length ? `顺序已保存（${writes.length} 条）` : '顺序未变化', 'success', 2500)
   })
 }
 
@@ -428,9 +461,9 @@ async function onUseTemplate(tpl: Template) {
     const created = await api.createTaskFromTemplate(tpl.id, selectedDir.value)
     showTemplates.value = false
     await reload()
-    syncMsg.value = `已按模板「${tpl.name}」创建任务`
+    setStatus(`已按模板「${tpl.name}」创建任务`, 'success', 3000)
     if (created && !visibleTasks.value.some((t) => t.id === created.id)) {
-      syncMsg.value = `已创建「${created.name}」，但被当前筛选或目录隐藏`
+      setStatus(`已创建「${created.name}」，但被当前筛选或目录隐藏`, 'info', 5000)
     }
   })
 }
@@ -540,16 +573,16 @@ async function onRemoveDir(dir: Directory) {
 
 // ---------- 同步 ----------
 async function doSync() {
-  syncMsg.value = '同步中…'
+  setStatus('同步中…', 'info')
   logInfo('sync', '用户触发手动同步')
   try {
     const r = await api.syncNow()
-    syncMsg.value = `拉取 ${r.pulled} / 推送 ${r.pushed} / 冲突 ${r.conflicts}`
+    setStatus(`已同步：拉取 ${r.pulled} / 推送 ${r.pushed} / 冲突 ${r.conflicts}`, 'success', 4000)
     logInfo('sync', `同步结果：拉取 ${r.pulled} / 推送 ${r.pushed} / 冲突 ${r.conflicts}`)
     await reload()
   } catch (e) {
-    syncMsg.value = `同步失败：${e}`
     logError('sync', `同步失败：${e}`)
+    reportError('同步失败', `同步失败：${e}`)
   }
 }
 
@@ -718,7 +751,7 @@ async function saveSettings() {
   settings.value = draft.value
   applyTheme((draft.value.theme as Theme) || 'system')
   showSettings.value = false
-  syncMsg.value = '设置已保存'
+  setStatus('设置已保存', 'success', 2500)
 }
 
 // ---------- 全局快捷键 ----------
@@ -1027,7 +1060,7 @@ function toggleOffset(m: number) {
         共 {{ tasks.length }} 条 · 已完成 {{ doneCount }}
       </div>
       <div class="spacer"></div>
-      <span class="sync-msg">{{ syncMsg }}</span>
+      <span class="sync-msg" :class="statusKind" :title="syncMsg">{{ syncMsg }}</span>
       <button v-if="conflicts.length" class="conflict-btn" :class="{ on: showConflicts }" @click="showConflicts = true">
         冲突 {{ conflicts.length }}
       </button>
@@ -1261,6 +1294,9 @@ function toggleOffset(m: number) {
 
     <!-- 数据统计 -->
     <StatsDialog v-if="showStats" :tasks="tasks" :categories="categories" @close="showStats = false" />
+
+    <!-- 瞬时提示（完整错误详情等，几秒自动消失） -->
+    <div v-if="toast" class="app-toast" :class="toast.kind">{{ toast.text }}</div>
 
     <!-- 设置弹窗 -->
     <div v-if="showSettings" class="modal-mask" @click.self="closeSettings">
@@ -1538,21 +1574,58 @@ function toggleOffset(m: number) {
   padding: 10px 16px;
   border-bottom: 1px solid var(--border);
   background: var(--panel);
+  flex-wrap: nowrap;
+  min-width: 0;
 }
 
 .brand {
   font-weight: 700;
   font-size: 15px;
+  flex: none;
+  white-space: nowrap;
 }
 
-.stats,
+.stats {
+  font-size: 12px;
+  color: var(--text-dim);
+  flex: none;
+  white-space: nowrap;
+}
+
+/* 中间状态文本：单行省略号，长错误也不再挤压右侧按钮 */
 .sync-msg {
   font-size: 12px;
   color: var(--text-dim);
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 42%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sync-msg.error {
+  color: var(--danger);
+}
+.sync-msg.success {
+  color: #16a34a;
+}
+
+/* 顶栏按钮固定尺寸，不因长文本被压缩或换行 */
+.topbar > button {
+  flex: none;
+  white-space: nowrap;
+}
+
+/* 窄窗口下隐藏统计文本，保证按钮不被挤出/换行 */
+@media (max-width: 900px) {
+  .stats {
+    display: none;
+  }
 }
 
 .spacer {
-  flex: 1;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .body {
@@ -2055,5 +2128,30 @@ function toggleOffset(m: number) {
   gap: 10px;
   padding: 12px 20px;
   border-top: 1px solid var(--border);
+}
+
+/* 瞬时提示条（完整错误信息等） */
+.app-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  max-width: min(680px, 80vw);
+  padding: 10px 14px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #fff;
+  background: rgba(30, 34, 42, 0.94);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.28);
+  z-index: 80;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.app-toast.error {
+  background: #b91c1c;
+}
+.app-toast.info {
+  background: #334155;
 }
 </style>
