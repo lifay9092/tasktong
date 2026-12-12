@@ -60,8 +60,9 @@ pub fn persist_geometry(window: &WebviewWindow, store: &Store) -> Result<(), Str
     Ok(())
 }
 
-/// 确保悬浮窗存在并按配置显示/隐藏、设置置顶。已存在则只更新属性。
-pub fn ensure(
+/// 同步版：确保悬浮窗存在并按配置显示/隐藏、设置置顶。已存在则只更新属性。
+/// 仅应在应用启动 setup（事件循环尚未运行、主线程可安全创建窗口）中直接调用。
+pub fn ensure_now(
     app: &AppHandle,
     store: &Arc<Mutex<Store>>,
     cfg: &FloatConfig,
@@ -116,6 +117,20 @@ pub fn ensure(
     win.show().map_err(|e| e.to_string())?;
     log_info!("float", "悬浮窗已显示");
     Ok(())
+}
+
+/// 运行期调用（命令 / 托盘事件可能运行在主线程）：把窗口的创建/显隐/置顶放到独立线程执行。
+/// 关键：绝不能在主线程同步调用 `WebviewWindowBuilder::build()`，否则 Windows 上会阻塞事件循环、
+/// 导致界面卡死且窗口不显示（设置已保存，重启后由 setup 创建才出现）。
+pub fn ensure(app: &AppHandle, store: &Arc<Mutex<Store>>, cfg: &FloatConfig) {
+    let app = app.clone();
+    let store = store.clone();
+    let cfg = cfg.clone();
+    std::thread::spawn(move || {
+        if let Err(e) = ensure_now(&app, &store, &cfg) {
+            log_warn!("float", "应用悬浮窗设置失败: {e}");
+        }
+    });
 }
 
 /// 隐藏悬浮窗（窗口保留，便于快速再显示）。

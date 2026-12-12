@@ -90,7 +90,7 @@ pub fn run() {
                     let s = store.lock().unwrap();
                     s.get_settings().map(|x| x.float).unwrap_or_default()
                 };
-                let _ = float::ensure(app.handle(), &store, &cfg);
+                let _ = float::ensure_now(app.handle(), &store, &cfg);
             }
             Ok(())
         })

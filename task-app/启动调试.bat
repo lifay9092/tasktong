@@ -32,8 +32,8 @@ if "%CLEANED%"=="1" (
     ping -n 2 127.0.0.1 >nul
 )
 
-echo [启动] 开发调试模式（Vite 热更新 + Tauri 窗口）...
+echo [启动] 开发调试模式（Vite 热更新 + Tauri 窗口，独立数据目录 com.lifay.task-app.dev）...
 echo [提示] 关闭应用窗口或按 Ctrl+C 退出
 echo.
-pnpm tauri dev
+pnpm tauri dev --config src-tauri/tauri.dev.conf.json
 pause

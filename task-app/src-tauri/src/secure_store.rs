@@ -9,11 +9,20 @@ use keyring::Entry;
 
 use crate::db::Store;
 
-const SERVICE: &str = "com.lifay.task-app";
 const USER: &str = "webdav-password";
 
+/// 凭据服务名：debug（开发调试）与 release（正式版）隔离，避免两套程序共用同一凭据。
+/// 与 `tauri.dev.conf.json` 里 dev 构建使用的 identifier（com.lifay.task-app.dev）保持一致。
+fn service_name() -> &'static str {
+    if cfg!(debug_assertions) {
+        "com.lifay.task-app.dev"
+    } else {
+        "com.lifay.task-app"
+    }
+}
+
 fn entry() -> Result<Entry, String> {
-    Entry::new(SERVICE, USER).map_err(|e| format!("打开系统凭据存储失败：{e}"))
+    Entry::new(service_name(), USER).map_err(|e| format!("打开系统凭据存储失败：{e}"))
 }
 
 /// 读取 WebDAV 密码（不存在时返回空串）
@@ -42,11 +51,13 @@ pub fn set_password(password: &str) -> Result<(), String> {
 }
 
 /// HTTP token 存储路径：优先 APPDATA，其次 HOME。
+/// debug 构建使用 `task-app-dev` 子目录，与正式版的 `task-app` 隔离。
 fn token_file_path() -> Result<std::path::PathBuf, String> {
     let base = std::env::var("APPDATA")
         .or_else(|_| std::env::var("HOME"))
         .map_err(|e| format!("无法定位配置目录: {e}"))?;
-    let dir = std::path::Path::new(&base).join("task-app");
+    let dir_name = if cfg!(debug_assertions) { "task-app-dev" } else { "task-app" };
+    let dir = std::path::Path::new(&base).join(dir_name);
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
     Ok(dir.join("http_token.bin"))
 }
