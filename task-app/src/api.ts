@@ -10,6 +10,7 @@ import type {
   Directory,
   Notification,
   ParsedTask,
+  SyncLog,
   SyncResult,
   Task,
   Template,
@@ -68,11 +69,14 @@ export const createTaskFromTemplate = (templateId: string, directoryId?: string 
 // ---- 文本解析 / 快捷键 ----
 export const parseTaskText = (text: string) => call<ParsedTask>('parse_task_text', { text })
 export const setGlobalShortcut = (accel: string) => call<string>('set_global_shortcut', { accel })
+export const setFloatShortcut = (accel: string) => call<string>('set_float_shortcut', { accel })
 export const suspendShortcut = () => call<null>('suspend_shortcut')
 export const resumeShortcut = () => call<null>('resume_shortcut')
 
 // ---- 同步 ----
 export const syncNow = () => invoke<SyncResult>('sync_now')
+export const listSyncLogs = (limit = 100) => call<SyncLog[]>('list_sync_logs', { limit })
+export const clearSyncLogs = () => call<null>('clear_sync_logs')
 export const resyncAll = () => invoke<SyncResult>('resync_all')
 export const testWebdav = (cfg: WebdavConfig) => invoke<string>('test_webdav', { cfg })
 export const testHttpConnection = (cfg: HttpConfig) => invoke<string>('test_http_connection', { cfg })

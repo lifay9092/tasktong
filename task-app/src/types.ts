@@ -120,6 +120,8 @@ export interface FloatConfig {
   opacity: number
   show_expired: boolean
   max_items: number
+  /** 显示/隐藏悬浮窗的全局快捷键（空=不启用） */
+  shortcut: string
 }
 
 export interface AppSettings {
@@ -148,6 +150,24 @@ export interface SyncResult {
   pushed: number
   conflicts: number
   last_sync_at: string
+}
+
+/** 同步日志：每次手动/后台同步的结果记录 */
+export interface SyncLog {
+  id: string
+  created_at: string
+  /** http | webdav */
+  backend: string
+  /** manual | auto */
+  trigger: string
+  /** success | error | skipped */
+  status: string
+  pushed: number
+  pulled: number
+  conflicts: number
+  unresolved_conflicts: number
+  duration_ms: number
+  message: string
 }
 
 /** 同步冲突：本地副本被云端 LWW 覆盖时留存，供手动合并 */

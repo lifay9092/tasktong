@@ -24,7 +24,7 @@ import { logError, logInfo, logWarn } from './logger'
 import { confirmAction, promptText } from './dialog'
 import { applyTheme, cachedTheme, watchSystemTheme, type Theme } from './theme'
 import { duplicateTask } from './taskUtils'
-import type { AppSettings, BackupInfo, Category, ConflictRecord, Directory, GroupBy, Task, Template, ViewMode, ViewPrefs } from './types'
+import type { AppSettings, BackupInfo, Category, ConflictRecord, Directory, GroupBy, SyncLog, Task, Template, ViewMode, ViewPrefs } from './types'
 
 const tasks = ref<Task[]>([])
 const directories = ref<Directory[]>([])
@@ -115,6 +115,10 @@ function openTaskFromDay(task: Task) {
 // 同步冲突
 const conflicts = ref<ConflictRecord[]>([])
 const showConflicts = ref(false)
+// 同步日志
+const syncLogs = ref<SyncLog[]>([])
+const showSyncLogs = ref(false)
+const syncLogBusy = ref(false)
 // 通知中心
 const unreadNotices = ref(0)
 const showNotices = ref(false)
@@ -251,6 +255,12 @@ onMounted(async () => {
   unlistenFocus = await listen('focus-quick-add', () => {
     quickAdd.value?.focus()
   })
+  // 后台自动同步结果：显示到顶栏状态并刷新列表
+  unlistenSyncResult = await listen('sync-result', async (e) => {
+    const r = e.payload as { pulled: number; pushed: number; conflicts: number }
+    setStatus(`自动同步：拉取 ${r.pulled} / 推送 ${r.pushed} / 冲突 ${r.conflicts}`, 'success', 4000)
+    await reload()
+  })
   // 悬浮窗点击任务：刷新后打开对应任务详情
   unlistenOpenTask = await listen('open-task', async (e) => {
     const id = (e.payload as { id?: string } | null)?.id
@@ -263,6 +273,7 @@ let unlistenReminder: (() => void) | undefined
 let unlistenSystemTheme: (() => void) | undefined
 let unlistenFocus: (() => void) | undefined
 let unlistenOpenTask: (() => void) | undefined
+let unlistenSyncResult: (() => void) | undefined
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onKey)
@@ -270,6 +281,7 @@ onUnmounted(() => {
   unlistenSystemTheme?.()
   unlistenFocus?.()
   unlistenOpenTask?.()
+  unlistenSyncResult?.()
   window.clearTimeout(statusTimer)
   window.clearTimeout(toastTimer)
 })
@@ -580,10 +592,50 @@ async function doSync() {
     setStatus(`已同步：拉取 ${r.pulled} / 推送 ${r.pushed} / 冲突 ${r.conflicts}`, 'success', 4000)
     logInfo('sync', `同步结果：拉取 ${r.pulled} / 推送 ${r.pushed} / 冲突 ${r.conflicts}`)
     await reload()
+    if (showSyncLogs.value) await loadSyncLogs()
   } catch (e) {
     logError('sync', `同步失败：${e}`)
     reportError('同步失败', `同步失败：${e}`)
   }
+}
+
+async function loadSyncLogs() {
+  if (syncLogBusy.value) return
+  syncLogBusy.value = true
+  try {
+    syncLogs.value = await api.listSyncLogs(200)
+  } catch (e) {
+    logError('sync', `读取同步日志失败：${e instanceof Error ? e.message : e}`)
+  } finally {
+    syncLogBusy.value = false
+  }
+}
+
+async function doClearSyncLogs() {
+  if (!(await confirmAction('清空所有同步日志记录？此操作不可撤销。'))) return
+  try {
+    await api.clearSyncLogs()
+    await loadSyncLogs()
+    setStatus('同步日志已清空', 'success', 2500)
+  } catch (e) {
+    reportError('清空失败', `清空同步日志失败：${e}`)
+  }
+}
+
+function openSyncLogs() {
+  showSyncLogs.value = true
+  void loadSyncLogs()
+}
+
+function syncStatusLabel(status: string): string {
+  return status === 'success' ? '成功' : status === 'error' ? '失败' : status === 'skipped' ? '已跳过' : status
+}
+
+function fmtLogTime(iso: string): string {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }
 
 // ---------- 设置弹窗 ----------
@@ -657,6 +709,7 @@ async function openSettings() {
           opacity: 0.92,
           show_expired: false,
           max_items: 8,
+          shortcut: '',
         },
         shortcut: 'CmdOrCtrl+Shift+N',
         theme: 'system',
@@ -667,6 +720,8 @@ async function openSettings() {
   httpTokenDraft.value = ''
   shortcutDraft.value = draft.value?.shortcut ?? ''
   shortcutMsg.value = ''
+  floatShortcutDraft.value = draft.value?.float?.shortcut ?? ''
+  floatShortcutMsg.value = ''
   api.getLogPath().then((p) => (logFilePath.value = p)).catch(() => {})
   showSettings.value = true
 }
@@ -757,7 +812,10 @@ async function saveSettings() {
 // ---------- 全局快捷键 ----------
 const shortcutDraft = ref('')
 const shortcutMsg = ref('')
-const recording = ref(false)
+const floatShortcutDraft = ref('')
+const floatShortcutMsg = ref('')
+/** 当前正在录制的快捷键：quick-add | float | null */
+const recording = ref<'quick-add' | 'float' | null>(null)
 
 /** 把键盘事件转换为 Tauri 加速器字符串 */
 function accelFromEvent(e: KeyboardEvent): string | null {
@@ -786,9 +844,10 @@ function accelFromEvent(e: KeyboardEvent): string | null {
   return parts.join('+')
 }
 
-function startRecord() {
-  recording.value = true
-  shortcutMsg.value = '请按下组合键（Esc 取消）'
+function startRecord(target: 'quick-add' | 'float') {
+  recording.value = target
+  if (target === 'quick-add') shortcutMsg.value = '请按下组合键（Esc 取消）'
+  else floatShortcutMsg.value = '请按下组合键（Esc 取消）'
   // 临时挂起当前快捷键，避免按下"当前组合键"时被系统拦截
   api.suspendShortcut().catch(() => {})
   window.addEventListener('keydown', onRecordKey, true)
@@ -796,7 +855,7 @@ function startRecord() {
 
 function stopRecord() {
   const wasRecording = recording.value
-  recording.value = false
+  recording.value = null
   window.removeEventListener('keydown', onRecordKey, true)
   // 恢复原快捷键（若已 apply 新值，会以新值为准另外注册）
   if (wasRecording) api.resumeShortcut().catch(() => {})
@@ -806,16 +865,23 @@ function onRecordKey(e: KeyboardEvent) {
   if (!recording.value) return
   e.preventDefault()
   e.stopPropagation()
+  const target = recording.value
   if (e.key === 'Escape') {
     stopRecord()
-    shortcutMsg.value = '已取消录制'
+    if (target === 'quick-add') shortcutMsg.value = '已取消录制'
+    else floatShortcutMsg.value = '已取消录制'
     return
   }
   const accel = accelFromEvent(e)
   if (!accel) return // 还在按修饰键，继续等
-  shortcutDraft.value = accel
+  if (target === 'quick-add') {
+    shortcutDraft.value = accel
+    shortcutMsg.value = `已录制：${accel}，点"应用"生效`
+  } else {
+    floatShortcutDraft.value = accel
+    floatShortcutMsg.value = `已录制：${accel}，点"应用"生效`
+  }
   stopRecord()
-  shortcutMsg.value = `已录制：${accel}，点"应用"生效`
 }
 
 function clearShortcut() {
@@ -828,10 +894,31 @@ async function applyShortcut() {
   try {
     const v = await api.setGlobalShortcut(shortcutDraft.value)
     if (settings.value) settings.value.shortcut = v
+    if (draft.value) draft.value.shortcut = v
+    shortcutDraft.value = v
     shortcutMsg.value = v ? `已生效：${v}` : '已关闭快捷键'
   } catch (e) {
     shortcutMsg.value = `失败：${e instanceof Error ? e.message : e}`
     logError('shortcut', `快捷键设置失败：${e instanceof Error ? e.message : e}`)
+  }
+}
+
+function clearFloatShortcut() {
+  floatShortcutDraft.value = ''
+  floatShortcutMsg.value = '已清空，点"应用"以关闭快捷键'
+}
+
+async function applyFloatShortcut() {
+  floatShortcutMsg.value = '应用中…'
+  try {
+    const v = await api.setFloatShortcut(floatShortcutDraft.value)
+    if (settings.value?.float) settings.value.float.shortcut = v
+    if (draft.value?.float) draft.value.float.shortcut = v
+    floatShortcutDraft.value = v
+    floatShortcutMsg.value = v ? `已生效：${v}` : '已关闭快捷键'
+  } catch (e) {
+    floatShortcutMsg.value = `失败：${e instanceof Error ? e.message : e}`
+    logError('shortcut', `悬浮窗快捷键设置失败：${e instanceof Error ? e.message : e}`)
   }
 }
 
@@ -1398,6 +1485,10 @@ function toggleOffset(m: number) {
             <button @click="doResync">重新全量上传</button>
             <span class="test-result">{{ resyncMsg }}</span>
           </div>
+          <div class="field-hint">自动同步按上方间隔周期性执行完整同步（先推后拉）；若存在未处理冲突，将跳过后续自动同步，直至冲突处理完毕。</div>
+          <div class="row">
+            <button @click="openSyncLogs">查看同步日志</button>
+          </div>
         </section>
         </div>
 
@@ -1408,12 +1499,12 @@ function toggleOffset(m: number) {
             <input
               v-model="shortcutDraft"
               class="shortcut-input"
-              :class="{ recording }"
-              :readonly="recording"
-              :placeholder="recording ? '请按下组合键…' : '如 CmdOrCtrl+Shift+N'"
+              :class="{ recording: recording === 'quick-add' }"
+              :readonly="recording === 'quick-add'"
+              :placeholder="recording === 'quick-add' ? '请按下组合键…' : '如 CmdOrCtrl+Shift+N'"
             />
-            <button :class="{ on: recording }" @click="recording ? stopRecord() : startRecord()">
-              {{ recording ? '录制中…' : '录制' }}
+            <button :class="{ on: recording === 'quick-add' }" @click="recording === 'quick-add' ? stopRecord() : startRecord('quick-add')">
+              {{ recording === 'quick-add' ? '录制中…' : '录制' }}
             </button>
             <button @click="clearShortcut">清除</button>
             <button class="primary" @click="applyShortcut">应用</button>
@@ -1498,6 +1589,25 @@ function toggleOffset(m: number) {
           <label>显示任务数量上限
             <input v-model.number="draft.float.max_items" type="number" min="1" max="50" :disabled="!draft.float.enabled" />
           </label>
+          <div class="field-block">
+            <span class="field-label">显示/隐藏快捷键</span>
+            <div class="row">
+              <input
+                v-model="floatShortcutDraft"
+                class="shortcut-input"
+                :class="{ recording: recording === 'float' }"
+                :readonly="recording === 'float'"
+                :placeholder="recording === 'float' ? '请按下组合键…' : '如 CmdOrCtrl+Shift+F'"
+              />
+              <button :class="{ on: recording === 'float' }" @click="recording === 'float' ? stopRecord() : startRecord('float')">
+                {{ recording === 'float' ? '录制中…' : '录制' }}
+              </button>
+              <button @click="clearFloatShortcut">清除</button>
+              <button class="primary" @click="applyFloatShortcut">应用</button>
+            </div>
+            <div class="test-result">{{ floatShortcutMsg }}</div>
+            <div class="field-hint">录制后按组合键即可随时显示/隐藏悬浮窗；留空则关闭该快捷键。需含 Ctrl/Alt/Shift 之一。</div>
+          </div>
           <div class="field-hint">按到期时间排序，剩余时间越短越靠前。拖动顶部栏移动，拖动左/右/下边缘调整大小；位置与尺寸会自动记住，重启沿用。</div>
         </section>
         </div>
@@ -1554,6 +1664,39 @@ function toggleOffset(m: number) {
         <div class="settings-footer">
           <button @click="closeSettings">取消</button>
           <button class="primary" @click="saveSettings">保存</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 同步日志查看 -->
+    <div v-if="showSyncLogs" class="modal-mask sync-log-mask" @click.self="showSyncLogs = false">
+      <div class="modal sync-log-modal">
+        <div class="settings-header">
+          <h3>同步日志</h3>
+          <button class="settings-close" title="关闭" @click="showSyncLogs = false">✕</button>
+        </div>
+        <div class="sync-log-body">
+          <div class="row">
+            <button :disabled="syncLogBusy" @click="loadSyncLogs">刷新</button>
+            <button :disabled="syncLogBusy || !syncLogs.length" @click="doClearSyncLogs">清空</button>
+            <span class="field-hint">记录每次手动/后台同步的推送、拉取、冲突与结果（最多 200 条）</span>
+          </div>
+          <div v-if="syncLogs.length" class="sync-log-list">
+            <div v-for="log in syncLogs" :key="log.id" class="sync-log-item" :class="log.status">
+              <div class="sync-log-head">
+                <span class="sync-log-badge" :class="log.status">{{ syncStatusLabel(log.status) }}</span>
+                <span class="sync-log-trigger">{{ log.trigger === 'auto' ? '后台自动' : '手动' }}</span>
+                <span class="sync-log-backend">{{ log.backend === 'http' ? '任务通云' : 'WebDAV' }}</span>
+                <span class="sync-log-time">{{ fmtLogTime(log.created_at) }}</span>
+              </div>
+              <div class="sync-log-detail">
+                推送 {{ log.pushed }} · 拉取 {{ log.pulled }} · 新增冲突 {{ log.conflicts }}
+                · 未处理冲突 {{ log.unresolved_conflicts }} · 耗时 {{ log.duration_ms }}ms
+              </div>
+              <div class="sync-log-msg">{{ log.message }}</div>
+            </div>
+          </div>
+          <div v-else class="field-hint">暂无同步记录</div>
         </div>
       </div>
     </div>
@@ -2154,4 +2297,56 @@ function toggleOffset(m: number) {
 .app-toast.info {
   background: #334155;
 }
+
+/* 同步日志弹窗（位于设置弹窗之上） */
+.sync-log-mask { z-index: 120; }
+.modal.sync-log-modal {
+  width: 640px;
+  max-width: 92vw;
+  max-height: 82vh;
+  display: flex;
+  flex-direction: column;
+}
+.sync-log-body {
+  padding: 4px 18px 18px;
+  overflow: auto;
+}
+.sync-log-list {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sync-log-item {
+  border: 1px solid var(--border, #e2e8f0);
+  border-left: 3px solid #94a3b8;
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--panel, rgba(127, 127, 127, 0.05));
+  font-size: 12.5px;
+}
+.sync-log-item.success { border-left-color: #16a34a; }
+.sync-log-item.error { border-left-color: #dc2626; }
+.sync-log-item.skipped { border-left-color: #f59e0b; }
+.sync-log-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.sync-log-badge {
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: #e2e8f0;
+  color: #334155;
+}
+.sync-log-badge.success { background: #dcfce7; color: #166534; }
+.sync-log-badge.error { background: #fee2e2; color: #991b1b; }
+.sync-log-badge.skipped { background: #fef3c7; color: #92400e; }
+.sync-log-trigger, .sync-log-backend { opacity: 0.85; }
+.sync-log-time { margin-left: auto; opacity: 0.7; }
+.sync-log-detail { margin-top: 4px; }
+.sync-log-msg { margin-top: 3px; opacity: 0.85; word-break: break-word; }
 </style>

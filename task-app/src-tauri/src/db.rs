@@ -122,6 +122,21 @@ impl Store {
                 read       INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_notify_read ON notifications(read, created_at);
+
+            CREATE TABLE IF NOT EXISTS sync_logs (
+                id                  TEXT PRIMARY KEY,
+                created_at          TEXT NOT NULL,
+                backend             TEXT NOT NULL,
+                trigger             TEXT NOT NULL,
+                status              TEXT NOT NULL,
+                pushed              INTEGER NOT NULL DEFAULT 0,
+                pulled              INTEGER NOT NULL DEFAULT 0,
+                conflicts           INTEGER NOT NULL DEFAULT 0,
+                unresolved_conflicts INTEGER NOT NULL DEFAULT 0,
+                duration_ms         INTEGER NOT NULL DEFAULT 0,
+                message             TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_synclog_created ON sync_logs(created_at DESC);
             "#,
         )
         .map_err(|e| format!("建表失败: {e}"))?;
@@ -745,6 +760,73 @@ impl Store {
         }
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM conflicts WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // ==================== 同步日志 ====================
+
+    /// 追加一条同步日志（手动/后台自动同步共用）。
+    pub fn add_sync_log(&self, log: &SyncLog) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO sync_logs
+             (id, created_at, backend, trigger, status, pushed, pulled, conflicts,
+              unresolved_conflicts, duration_ms, message)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                log.id,
+                log.created_at,
+                log.backend,
+                log.trigger,
+                log.status,
+                log.pushed as i64,
+                log.pulled as i64,
+                log.conflicts as i64,
+                log.unresolved_conflicts as i64,
+                log.duration_ms as i64,
+                log.message,
+            ],
+        )
+        .map_err(|e| format!("写同步日志失败: {e}"))?;
+        Ok(())
+    }
+
+    /// 同步日志列表（最新在前），`limit` 限制条数。
+    pub fn list_sync_logs(&self, limit: i64) -> Result<Vec<SyncLog>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id, created_at, backend, trigger, status, pushed, pulled, conflicts,
+                             unresolved_conflicts, duration_ms, message
+                      FROM sync_logs ORDER BY created_at DESC, rowid DESC LIMIT ?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([limit], |r| {
+            Ok(SyncLog {
+                id: r.get(0)?,
+                created_at: r.get(1)?,
+                backend: r.get(2)?,
+                trigger: r.get(3)?,
+                status: r.get(4)?,
+                pushed: r.get::<_, i64>(5)? as usize,
+                pulled: r.get::<_, i64>(6)? as usize,
+                conflicts: r.get::<_, i64>(7)? as usize,
+                unresolved_conflicts: r.get::<_, i64>(8)? as usize,
+                duration_ms: r.get::<_, i64>(9)? as u64,
+                message: r.get(10)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    /// 清空同步日志。
+    pub fn clear_sync_logs(&self) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM sync_logs", [])
             .map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -1420,6 +1502,37 @@ mod tests {
         assert_eq!(store.unread_notification_count().unwrap(), 0);
         store.clear_notifications().unwrap();
         assert!(store.list_notifications(10).unwrap().is_empty());
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// 同步日志：追加、按时间倒序、limit、清空
+    #[test]
+    fn sync_log_crud() {
+        let (store, path) = temp_store("synclog");
+        let mk = |id: &str, created: &str| SyncLog {
+            id: id.into(),
+            created_at: created.into(),
+            backend: "http".into(),
+            trigger: "auto".into(),
+            status: "success".into(),
+            pushed: 1, pulled: 2, conflicts: 0,
+            unresolved_conflicts: 0,
+            duration_ms: 123,
+            message: "推送 1 / 拉取 2 / 新增冲突 0".into(),
+        };
+        store.add_sync_log(&mk("a", "2026-01-01T00:00:00Z")).unwrap();
+        store.add_sync_log(&mk("b", "2026-01-02T00:00:00Z")).unwrap();
+        let all = store.list_sync_logs(100).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].id, "b", "最新日志应排在最前");
+        assert_eq!(all[1].pushed, 1);
+        assert_eq!(all[0].duration_ms, 123);
+        let one = store.list_sync_logs(1).unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].id, "b");
+        store.clear_sync_logs().unwrap();
+        assert!(store.list_sync_logs(100).unwrap().is_empty());
         drop(store);
         let _ = std::fs::remove_file(path);
     }

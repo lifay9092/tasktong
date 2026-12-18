@@ -20,7 +20,6 @@ use tauri::{Emitter, Manager};
 
 use commands::AppState;
 use db::Store;
-use sync::SyncEngine;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -31,11 +30,25 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, _shortcut, event| {
-                    if event.state() == ShortcutState::Pressed {
-                        show_main_window(app);
-                        let _ = app.emit("focus-quick-add", ());
+                .with_handler(|app, shortcut, event| {
+                    if event.state() != ShortcutState::Pressed { return; }
+                    // 悬浮窗快捷键：读取当前设置匹配（快捷键可能随时在设置里改）
+                    let float_accel = {
+                        let state = app.try_state::<AppState>();
+                        state.and_then(|s| s.store.lock().unwrap().get_settings().ok())
+                            .map(|x| x.float.shortcut).unwrap_or_default()
+                    };
+                    if !float_accel.trim().is_empty() {
+                        if let Ok(sc) = float_accel.parse::<Shortcut>() {
+                            if *shortcut == sc {
+                                toggle_float_window(app);
+                                return;
+                            }
+                        }
                     }
+                    // 其余快捷键（快速录入）：显示主窗并聚焦输入框
+                    show_main_window(app);
+                    let _ = app.emit("focus-quick-add", ());
                 })
                 .build(),
         )
@@ -64,20 +77,23 @@ pub fn run() {
             app.manage(app_state.clone());
 
             // 后台轮询同步（默认 20 秒，可在设置中调整）
-            spawn_sync_loop(store.clone());
+            spawn_sync_loop(app_state.clone(), app.handle().clone());
             // SSE 实时推送（HTTP 单权威源）；断线由轮询兜底
-            spawn_http_sse(app_state);
+            spawn_http_sse(app_state, app.handle().clone());
             // 到期提醒调度（30 秒粒度）
             notify::spawn(app.handle().clone(), store.clone());
 
             // 全局快捷键（读取设置后注册；非法值静默忽略）
-            let accel = {
+            {
                 let s = store.lock().unwrap();
-                s.get_settings().map(|x| x.shortcut).unwrap_or_default()
-            };
-            if !accel.trim().is_empty() {
-                if let Ok(sc) = accel.parse::<Shortcut>() {
-                    let _ = app.global_shortcut().register(sc);
+                if let Ok(settings) = s.get_settings() {
+                    for accel in [&settings.shortcut, &settings.float.shortcut] {
+                        if !accel.trim().is_empty() {
+                            if let Ok(sc) = accel.parse::<Shortcut>() {
+                                let _ = app.global_shortcut().register(sc);
+                            }
+                        }
+                    }
                 }
             }
 
@@ -133,10 +149,13 @@ pub fn run() {
             commands::create_task_from_template,
             commands::parse_task_text,
             commands::set_global_shortcut,
+            commands::set_float_shortcut,
             commands::suspend_shortcut,
             commands::resume_shortcut,
             commands::save_settings,
             commands::sync_now,
+            commands::list_sync_logs,
+            commands::clear_sync_logs,
             commands::resync_all,
             commands::test_webdav,
             commands::test_http_connection,
@@ -228,7 +247,7 @@ fn toggle_float_window(app: &tauri::AppHandle) {
 
 /// HTTP 单权威源 SSE 监听：收到变更事件立即触发一次完整同步。
 /// 设置切换/退出时通过 stop watch 通道停止。
-fn spawn_http_sse(state: AppState) {
+fn spawn_http_sse(state: AppState, app_handle: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         let (rev_tx, mut rev_rx) = tokio::sync::watch::channel::<i64>(0);
         let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -257,43 +276,47 @@ fn spawn_http_sse(state: AppState) {
         while rev_rx.changed().await.is_ok() {
             let rev = *rev_rx.borrow_and_update();
             if rev <= 0 { continue; }
-            // 收到事件 → 立即同步（先推后拉）
-            let (cfg, token) = {
-                let s = state.store.lock().unwrap();
-                match s.get_settings() {
-                    Ok(set) => (set.http.clone(), crate::secure_store::get_token().unwrap_or_default()),
-                    Err(_) => continue,
-                }
-            };
-            if cfg.base_url.trim().is_empty() || token.is_empty() { continue; }
-            let http_cfg = crate::http_sync::HttpSyncConfig {
-                base_url: cfg.base_url, token, insecure: cfg.insecure,
-            };
-            let _ = state.http_sync.sync(&http_cfg).await;
+            // 收到事件 → 立即同步（先推后拉），走统一入口（含冲突守卫与日志）
+            if let Ok(Some(r)) = crate::commands::perform_auto_sync(&state).await {
+                let _ = app_handle.emit("sync-result", r);
+            }
         }
         listen.abort();
     });
 }
 
-/// 后台轮询：周期性拉取远端变更。仅在配置了 WebDAV 且自动同步开启时生效。
-fn spawn_sync_loop(store: Arc<Mutex<Store>>) {
+/// 后台自动同步：按设置的间隔（默认 20 秒）周期性执行完整同步（先推后拉）。
+/// 覆盖 HTTP 与 WebDAV 两种后端，统一走 `perform_auto_sync`（含冲突守卫 + 同步日志）。
+/// 仅在 自动模式 + 后端已配置 时执行；手动模式下不触发。
+fn spawn_sync_loop(state: AppState, app_handle: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         // 启动后稍等，避免与界面初始化抢占
         tokio::time::sleep(Duration::from_secs(3)).await;
         loop {
-            let (cfg, interval) = {
-                let s = store.lock().unwrap();
+            let (should_sync, interval) = {
+                let s = state.store.lock().unwrap();
                 match s.get_settings() {
-                    Ok(settings) => (settings.webdav, settings.sync.poll_interval_sec.max(10)),
-                    Err(_) => (Default::default(), 20),
+                    Ok(settings) => {
+                        let configured = if settings.sync.backend == "http" {
+                            !settings.http.base_url.trim().is_empty()
+                                && !crate::secure_store::get_token().unwrap_or_default().is_empty()
+                        } else {
+                            !settings.webdav.url.trim().is_empty()
+                        };
+                        (
+                            settings.sync.mode == "auto" && configured,
+                            settings.sync.poll_interval_sec.max(10),
+                        )
+                    }
+                    Err(_) => (false, 20),
                 }
             };
-
-            if !cfg.url.trim().is_empty() {
-                let engine = SyncEngine::new(store.clone());
-                let _ = engine.pull_only(&cfg).await;
+            if should_sync {
+                if let Ok(Some(r)) = crate::commands::perform_auto_sync(&state).await {
+                    // 自动同步结果广播给主窗口（顶栏状态），日志由 perform_sync 统一落库
+                    let _ = app_handle.emit("sync-result", r);
+                }
             }
-
             tokio::time::sleep(Duration::from_secs(interval)).await;
         }
     });

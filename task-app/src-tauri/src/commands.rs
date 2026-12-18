@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, State, WebviewWindow};
 
 use crate::db::Store;
-use crate::{log_error, log_info};
+use crate::{log_error, log_info, log_warn};
 use crate::http_sync::{BackupInfo, HttpSyncConfig, HttpSyncEngine};
 use crate::models::*;
 use crate::secure_store;
@@ -347,6 +347,22 @@ pub fn create_task_from_template(
 
 // ==================== 全局快捷键 ====================
 
+/// 从设置重新注册全部全局快捷键（快速录入 + 悬浮窗开关）。
+/// 只注册非空且可解析的加速器；重复的键后者会注册失败（静默忽略）。
+fn register_all_shortcuts(app: &tauri::AppHandle, state: &AppState) -> Result<(), String> {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+    let store = state.store.lock().unwrap();
+    let settings = store.get_settings()?;
+    for accel in [&settings.shortcut, &settings.float.shortcut] {
+        if accel.trim().is_empty() { continue; }
+        match accel.parse::<tauri_plugin_global_shortcut::Shortcut>() {
+            Ok(sc) => { let _ = app.global_shortcut().register(sc); }
+            Err(e) => log_error!("shortcut", "快捷键「{accel}」格式无效：{e}"),
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn set_global_shortcut(
     app: tauri::AppHandle,
@@ -358,26 +374,63 @@ pub fn set_global_shortcut(
     let _ = app.global_shortcut().unregister_all();
     let trimmed = accel.trim().to_string();
 
+    // 先校验新值格式，再写库，最后统一重注册（避免写库后注册失败导致状态不一致）
     if !trimmed.is_empty() {
-        match trimmed.parse::<tauri_plugin_global_shortcut::Shortcut>() {
-            Ok(sc) => {
-                if let Err(e) = app.global_shortcut().register(sc) {
-                    return Ok(ApiResponse::err(format!("快捷键注册失败：{e}")));
-                }
-            }
-            Err(e) => return Ok(ApiResponse::err(format!("快捷键格式无效：{e}"))),
+        if let Err(e) = trimmed.parse::<tauri_plugin_global_shortcut::Shortcut>() {
+            return Ok(ApiResponse::err(format!("快捷键格式无效：{e}")));
         }
     }
 
-    let store = state.store.lock().unwrap();
-    match store.get_settings() {
-        Ok(mut s) => {
-            s.shortcut = trimmed.clone();
-            if let Err(e) = store.set_settings(&s) {
-                return Ok(ApiResponse::err(e));
+    {
+        let store = state.store.lock().unwrap();
+        match store.get_settings() {
+            Ok(mut s) => {
+                s.shortcut = trimmed.clone();
+                if let Err(e) = store.set_settings(&s) {
+                    return Ok(ApiResponse::err(e));
+                }
             }
+            Err(e) => return Ok(ApiResponse::err(e)),
         }
-        Err(e) => return Ok(ApiResponse::err(e)),
+    }
+    if let Err(e) = register_all_shortcuts(&app, &state) {
+        return Ok(ApiResponse::err(e));
+    }
+    ok(trimmed)
+}
+
+/// 设置悬浮窗显示/隐藏快捷键（空字符串=关闭）
+#[tauri::command]
+pub fn set_float_shortcut(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    accel: String,
+) -> R<String> {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+
+    let _ = app.global_shortcut().unregister_all();
+    let trimmed = accel.trim().to_string();
+
+    if !trimmed.is_empty() {
+        if let Err(e) = trimmed.parse::<tauri_plugin_global_shortcut::Shortcut>() {
+            return Ok(ApiResponse::err(format!("快捷键格式无效：{e}")));
+        }
+    }
+
+    {
+        let store = state.store.lock().unwrap();
+        match store.get_settings() {
+            Ok(mut s) => {
+                s.float.shortcut = trimmed.clone();
+                if let Err(e) = store.set_settings(&s) {
+                    return Ok(ApiResponse::err(e));
+                }
+            }
+            Err(e) => return Ok(ApiResponse::err(e)),
+        }
+    }
+    if let Err(e) = register_all_shortcuts(&app, &state) {
+        return Ok(ApiResponse::err(e));
     }
     ok(trimmed)
 }
@@ -393,15 +446,8 @@ pub fn suspend_shortcut(app: tauri::AppHandle) -> R<()> {
 /// 恢复全局快捷键（从设置读取，重新注册）
 #[tauri::command]
 pub fn resume_shortcut(app: tauri::AppHandle, state: State<'_, AppState>) -> R<()> {
-    use tauri_plugin_global_shortcut::GlobalShortcutExt;
-    let accel = {
-        let store = state.store.lock().unwrap();
-        store.get_settings().map(|s| s.shortcut).unwrap_or_default()
-    };
-    if !accel.trim().is_empty() {
-        if let Ok(sc) = accel.parse::<tauri_plugin_global_shortcut::Shortcut>() {
-            let _ = app.global_shortcut().register(sc);
-        }
+    if let Err(e) = register_all_shortcuts(&app, &state) {
+        return Ok(ApiResponse::err(e));
     }
     ok(())
 }
@@ -415,15 +461,31 @@ pub fn parse_task_text(text: String) -> R<crate::parse::ParsedTask> {
 
 // ==================== 同步 ====================
 
-#[tauri::command]
-pub async fn sync_now(state: State<'_, AppState>) -> Result<SyncResult, String> {
+/// 触发来源：manual（手动点击）| auto（后台定时器/SSE 自动）
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SyncTrigger {
+    Manual,
+    Auto,
+}
+
+impl SyncTrigger {
+    pub fn as_str(&self) -> &'static str {
+        match self { SyncTrigger::Manual => "manual", SyncTrigger::Auto => "auto" }
+    }
+}
+
+/// 执行一次真实同步并写同步日志。
+/// 后台自动同步的冲突守卫在 `perform_auto_sync` 中完成；手动同步不经守卫，始终执行。
+async fn perform_sync(state: &AppState, trigger: SyncTrigger) -> Result<SyncResult, String> {
     let (backend, webdav, http_cfg, token) = {
         let store = state.store.lock().unwrap();
         let settings = store.get_settings()?;
         (settings.sync.backend.clone(), settings.webdav, settings.http.clone(), secure_store::get_token().unwrap_or_default())
     };
-    log_info!("sync", "开始同步，后端={backend}，地址={}", if backend == "http" { &http_cfg.base_url } else { &webdav.url });
     let started = std::time::Instant::now();
+    log_info!("sync", "开始同步，后端={backend}，触发={}，地址={}", trigger.as_str(),
+        if backend == "http" { &http_cfg.base_url } else { &webdav.url });
+
     let result = if backend == "http" {
         if http_cfg.base_url.trim().is_empty() || token.is_empty() {
             return Err("请先配置 HTTP 服务地址和 token".into());
@@ -461,7 +523,96 @@ pub async fn sync_now(state: State<'_, AppState>) -> Result<SyncResult, String> 
             },
         }
     };
+
+    // 同步日志：手动同步总是记录；后台自动同步仅在有实际变更（推送/拉取/冲突）或失败时记录，
+    // 避免每 20 秒一条"0/0/0"的空日志把日志表撑爆（需求 2.3 补充）。
+    let has_changes = match &result {
+        Ok(r) => r.pushed > 0 || r.pulled > 0 || r.conflicts > 0,
+        Err(_) => true, // 失败无论是否自动都记录，便于排查
+    };
+    if trigger == SyncTrigger::Manual || has_changes {
+        let unresolved = state.store.lock().unwrap().list_conflicts().map(|v| v.len()).unwrap_or(0);
+        let duration = started.elapsed().as_millis() as u64;
+        let (status, message, pushed, pulled, conflicts) = match &result {
+            Ok(r) => (
+                "success",
+                format!("推送 {} / 拉取 {} / 新增冲突 {}", r.pushed, r.pulled, r.conflicts),
+                r.pushed, r.pulled, r.conflicts,
+            ),
+            Err(e) => ("error", e.clone(), 0, 0, 0),
+        };
+        let log = SyncLog {
+            id: uuid::Uuid::new_v4().to_string(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            backend: backend.clone(),
+            trigger: trigger.as_str().into(),
+            status: status.into(),
+            pushed, pulled, conflicts,
+            unresolved_conflicts: unresolved,
+            duration_ms: duration,
+            message,
+        };
+        if let Err(e) = state.store.lock().unwrap().add_sync_log(&log) {
+            log_error!("sync", "写同步日志失败：{e}");
+        }
+    }
     result
+}
+
+/// 后台自动同步入口（定时器/SSE 共用）。
+/// 返回 `None` 表示本次不广播结果（顶栏不显示）：
+/// - 非自动模式；
+/// - 存在未处理冲突——按需求 2.3.2，用户处理完冲突前不再触发真实同步、也不记录日志；
+/// - 同步成功但无任何变更（0 推送/0 拉取/0 冲突）——避免每 20 秒在顶栏闪一条空结果。
+/// 返回 `Some(result)` 表示发生了实际变更，调用方据此显示到同步结果界面。
+/// 失败仍返回 Err（由 perform_sync 记录到日志），但不广播到 UI。
+pub async fn perform_auto_sync(state: &AppState) -> Result<Option<SyncResult>, String> {
+    let mode = {
+        let store = state.store.lock().unwrap();
+        store.get_settings()?.sync.mode.clone()
+    };
+    // 只有自动模式才跑后台同步
+    if mode != "auto" {
+        return Ok(None);
+    }
+    // 存在未处理冲突：静默跳过（真实同步与同步日志都不做），等用户处理完再恢复
+    let unresolved = state.store.lock().unwrap().list_conflicts().map(|v| v.len()).unwrap_or(0);
+    if unresolved > 0 {
+        log_warn!("sync", "自动同步跳过：存在 {} 条未处理冲突（等待用户处理）", unresolved);
+        return Ok(None);
+    }
+    let result = perform_sync(state, SyncTrigger::Auto).await?;
+    // 无变更的自动同步不广播（日志在 perform_sync 里也已按此规则跳过）
+    if result.pushed == 0 && result.pulled == 0 && result.conflicts == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(result))
+    }
+}
+
+#[tauri::command]
+pub async fn sync_now(state: State<'_, AppState>) -> Result<SyncResult, String> {
+    perform_sync(&state, SyncTrigger::Manual).await
+}
+
+// ==================== 同步日志 ====================
+
+#[tauri::command]
+pub fn list_sync_logs(state: State<'_, AppState>, limit: Option<i64>) -> R<Vec<SyncLog>> {
+    let store = state.store.lock().unwrap();
+    match store.list_sync_logs(limit.unwrap_or(100)) {
+        Ok(v) => ok(v),
+        Err(e) => Ok(ApiResponse::err(e)),
+    }
+}
+
+#[tauri::command]
+pub fn clear_sync_logs(state: State<'_, AppState>) -> R<()> {
+    let store = state.store.lock().unwrap();
+    match store.clear_sync_logs() {
+        Ok(()) => ok(()),
+        Err(e) => Ok(ApiResponse::err(e)),
+    }
 }
 
 /// 重置推送游标后全量同步（换目录/换服务器/数据不一致时用）

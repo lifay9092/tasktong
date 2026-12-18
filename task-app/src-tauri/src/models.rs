@@ -271,6 +271,8 @@ fn default_poll_interval() -> u64 { 20 }
 fn default_conflict() -> String { "lastWrite".into() }
 fn default_backend() -> String { "webdav".into() }
 fn default_shortcut() -> String { "CmdOrCtrl+Shift+N".into() }
+/// 悬浮窗显示/隐藏快捷键默认关闭（留空）
+fn default_float_shortcut() -> String { String::new() }
 
 impl Default for SyncConfig {
     fn default() -> Self {
@@ -343,6 +345,9 @@ pub struct FloatConfig {
     /// 列表最多显示条数
     #[serde(default = "default_max_items")]
     pub max_items: u32,
+    /// 显示/隐藏悬浮窗的全局快捷键（加速器字符串，空=不启用）
+    #[serde(default = "default_float_shortcut")]
+    pub shortcut: String,
 }
 
 fn default_true() -> bool {
@@ -363,6 +368,7 @@ impl Default for FloatConfig {
             opacity: default_opacity(),
             show_expired: false,
             max_items: default_max_items(),
+            shortcut: default_float_shortcut(),
         }
     }
 }
@@ -471,6 +477,31 @@ pub struct SyncResult {
     pub pushed: usize,
     pub conflicts: usize,
     pub last_sync_at: String,
+}
+
+// ============ 同步日志 ============
+
+/// 一次同步操作（手动/后台自动）的结果记录。
+/// `backend`: http | webdav；`trigger`: manual | auto；`status`: success | error | skipped。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncLog {
+    pub id: String,
+    pub created_at: String,
+    pub backend: String,
+    pub trigger: String,
+    pub status: String,
+    /// 推送条数（失败/跳过时为 0）
+    pub pushed: usize,
+    /// 拉取条数（失败/跳过时为 0）
+    pub pulled: usize,
+    /// 本次新增冲突数
+    pub conflicts: usize,
+    /// 记录时仍未处理的冲突总数（用于解释"自动同步被跳过"）
+    pub unresolved_conflicts: usize,
+    /// 耗时毫秒
+    pub duration_ms: u64,
+    /// 人类可读的结果说明（含错误/跳过原因）
+    pub message: String,
 }
 
 // ============ 统一响应 ============
@@ -699,6 +730,15 @@ mod tests {
         let cat: Category = serde_json::from_str(json).expect("部分分类应可反序列化");
         assert_eq!(cat.id, "");
         assert_eq!(cat.name, "学习");
+    }
+
+    /// 旧版设置（float 无 shortcut 字段）应平滑迁移为关闭
+    #[test]
+    fn legacy_float_config_deserializes() {
+        let json = r##"{"enabled":true,"always_on_top":true,"opacity":0.9,"show_expired":false,"max_items":8}"##;
+        let cfg: FloatConfig = serde_json::from_str(json).expect("旧版悬浮窗配置应可反序列化");
+        assert!(cfg.enabled);
+        assert_eq!(cfg.shortcut, "");
     }
 
     /// 完整实体序列化 → 反序列化 应无损失
