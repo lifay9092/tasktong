@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import * as api from './api'
@@ -67,22 +67,23 @@ function levelOf(diff: number): Level {
   return 'normal'
 }
 
-/** 全部待提醒项（已过滤 + 按到期时间升序） */
-const items = computed<Item[]>(() => {
-  const showExpired = floatCfg.value?.show_expired ?? false
+/** 当前激活的列表 TAB：'upcoming' 正常提醒 | 'expired' 已过期专项 */
+const activeTab = ref<'upcoming' | 'expired'>('upcoming')
+
+/** 全部待提醒项（未过期） */
+const upcomingItems = computed<Item[]>(() => {
   const out: Item[] = []
   for (const t of tasks.value) {
     if (t.deleted || t.status === 'done') continue
     const dueMs = parseDueMs(t)
     if (dueMs == null) continue
     const diff = dueMs - now.value
-    const overdue = diff < 0
-    if (overdue && !showExpired) continue
-    if (t.status === 'expired' && !showExpired) continue
+    if (diff < 0) continue // 过期项归入专项列表
+    if (t.status === 'expired') continue
     out.push({
       task: t,
       dueMs,
-      remainText: overdue ? `已过期 ${fmtSpan(-diff)}` : `还有 ${fmtSpan(diff)}`,
+      remainText: `还有 ${fmtSpan(diff)}`,
       level: levelOf(diff),
     })
   }
@@ -90,19 +91,54 @@ const items = computed<Item[]>(() => {
   return out
 })
 
+/** 全部已过期专项项（按到期时间降序：刚过期的最紧急，排最上） */
+const expiredItems = computed<Item[]>(() => {
+  const out: Item[] = []
+  for (const t of tasks.value) {
+    if (t.deleted || t.status === 'done') continue
+    const dueMs = parseDueMs(t)
+    if (dueMs == null) continue
+    const diff = dueMs - now.value
+    if (diff >= 0) continue
+    out.push({
+      task: t,
+      dueMs,
+      remainText: `已过期 ${fmtSpan(-diff)}`,
+      level: 'overdue',
+    })
+  }
+  out.sort((a, b) => b.dueMs - a.dueMs)
+  return out
+})
+
+/** 设置开启「显示已过期任务」时才出现已过期 TAB（默认关，保持向后兼容） */
+const showExpiredTab = computed(() => floatCfg.value?.show_expired ?? false)
+
 const maxItems = computed(() => {
   const n = floatCfg.value?.max_items ?? 8
   return Math.min(50, Math.max(1, n))
 })
-const shown = computed(() => items.value.slice(0, maxItems.value))
-const total = computed(() => items.value.length)
+/** 当前激活 TAB 的完整列表 */
+const activeItems = computed(() =>
+  activeTab.value === 'expired' ? expiredItems.value : upcomingItems.value,
+)
+const shown = computed(() => activeItems.value.slice(0, maxItems.value))
+const total = computed(() => activeItems.value.length)
 const overflow = computed(() => Math.max(0, total.value - shown.value.length))
 
 const bgOpacity = computed(() => {
   const v = floatCfg.value?.opacity ?? 0.92
   return String(Math.min(1, Math.max(0.3, v)))
 })
-const emptyText = computed(() => (loaded.value ? '暂无待提醒任务' : '加载中…'))
+const emptyText = computed(() => {
+  if (!loaded.value) return '加载中…'
+  return activeTab.value === 'expired' ? '暂无已过期任务' : '暂无待提醒任务'
+})
+
+// 隐藏了已过期 TAB（设置被关）时，强制回到「提醒」TAB
+watch(showExpiredTab, (on) => {
+  if (!on && activeTab.value === 'expired') activeTab.value = 'upcoming'
+})
 
 // ---------- 数据加载 ----------
 async function load() {
@@ -224,7 +260,7 @@ onUnmounted(() => {
   <div class="fw">
     <div class="fw-bg" :style="{ opacity: bgOpacity }"></div>
 
-    <div class="fw-inner">
+      <div class="fw-inner">
       <header class="fw-bar" data-tauri-drag-region>
         <span class="fw-logo" data-tauri-drag-region>☁️</span>
         <span class="fw-title" data-tauri-drag-region>提醒</span>
@@ -233,6 +269,20 @@ onUnmounted(() => {
         <button class="fw-btn" title="打开任务通" @mousedown.stop @click="openMain">↗</button>
         <button class="fw-btn" title="关闭悬浮窗" @mousedown.stop @click="closeWin">✕</button>
       </header>
+
+      <!-- TAB 切换：正常提醒 / 已过期专项（仅设置开启时出现） -->
+      <div v-if="showExpiredTab" class="fw-tabs">
+        <button
+          class="fw-tab"
+          :class="{ on: activeTab === 'upcoming' }"
+          @click="activeTab = 'upcoming'"
+        >提醒{{ upcomingItems.length > 0 ? ` (${upcomingItems.length})` : '' }}</button>
+        <button
+          class="fw-tab"
+          :class="{ on: activeTab === 'expired' }"
+          @click="activeTab = 'expired'"
+        >已过期{{ expiredItems.length > 0 ? ` (${expiredItems.length})` : '' }}</button>
+      </div>
 
       <div class="fw-list">
         <div v-if="shown.length === 0" class="fw-empty">{{ emptyText }}</div>
@@ -258,7 +308,7 @@ onUnmounted(() => {
         </div>
         <div v-if="overflow > 0" class="fw-more">还有 {{ overflow }} 项…</div>
       </div>
-    </div>
+      </div>
 
     <div v-if="flashMsg" class="fw-flash">{{ flashMsg }}</div>
 
@@ -341,6 +391,35 @@ onUnmounted(() => {
 .fw-btn:hover {
   background: var(--accent-soft);
   color: var(--accent);
+}
+
+/* TAB 切换条 */
+.fw-tabs {
+  display: flex;
+  gap: 2px;
+  padding: 4px 8px 0;
+  border-bottom: 1px solid var(--border);
+}
+.fw-tab {
+  flex: 1;
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 6px 6px;
+  border-bottom: 2px solid transparent;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fw-tab:hover {
+  color: var(--text);
+}
+.fw-tab.on {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
 }
 
 /* 列表 */
