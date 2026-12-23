@@ -10,6 +10,7 @@ import type {
   Directory,
   Notification,
   ParsedTask,
+  ReportResponse,
   SyncLog,
   SyncResult,
   Task,
@@ -68,6 +69,13 @@ export const createTaskFromTemplate = (templateId: string, directoryId?: string 
 
 // ---- 文本解析 / 快捷键 ----
 export const parseTaskText = (text: string) => call<ParsedTask>('parse_task_text', { text })
+export const getReportLogs = (params: {
+  start_date: string
+  end_date: string
+  category_id?: string | null
+  directory_id?: string | null
+  keyword?: string | null
+}) => call<ReportResponse>('get_report_logs', params)
 export const setGlobalShortcut = (accel: string) => call<string>('set_global_shortcut', { accel })
 export const setFloatShortcut = (accel: string) => call<string>('set_float_shortcut', { accel })
 export const suspendShortcut = () => call<null>('suspend_shortcut')

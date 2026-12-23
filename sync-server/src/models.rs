@@ -213,3 +213,58 @@ pub struct VerifyRequest {
 pub struct VerifyResponse {
     pub ok: bool,
 }
+
+// ============ 周报/月报日志统计 ============
+
+/// 一条任务变更明细（用于周报/月报回顾）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportChange {
+    pub id: String,
+    pub entity_id: String,
+    /// 变更时刻（RFC3339 UTC，来自 change.timestamp）
+    pub timestamp: String,
+    /// created | updated | completed | deleted | restored
+    pub action: String,
+    pub task_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub directory_id: Option<String>,
+    pub priority: String,
+    pub origin: String,
+    /// 人类可读的字段变化摘要，如「状态 待办→已完成」
+    pub changes: Vec<String>,
+}
+
+/// 某一天的汇总
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportDay {
+    /// YYYY-MM-DD（按客户端时区）
+    pub date: String,
+    pub created: usize,
+    pub updated: usize,
+    pub completed: usize,
+    pub deleted: usize,
+    pub items: Vec<ReportChange>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportTotals {
+    pub created: usize,
+    pub updated: usize,
+    pub completed: usize,
+    pub deleted: usize,
+    /// 涉及的不同任务数
+    pub tasks: usize,
+    pub active_days: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportResponse {
+    pub start_date: String,
+    pub end_date: String,
+    pub totals: ReportTotals,
+    pub days: Vec<ReportDay>,
+    /// changes 表中最早的任务变更时刻（UTC），用于提示历史完整性
+    pub earliest_log_at: Option<String>,
+}

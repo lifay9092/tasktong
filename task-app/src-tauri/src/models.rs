@@ -504,6 +504,72 @@ pub struct SyncLog {
     pub message: String,
 }
 
+// ============ 周报/月报日志统计 ============
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportChange {
+    pub id: String,
+    pub entity_id: String,
+    pub timestamp: String,
+    /// created | updated | completed | deleted | restored
+    pub action: String,
+    pub task_name: String,
+    #[serde(default)]
+    pub category_id: Option<String>,
+    #[serde(default)]
+    pub directory_id: Option<String>,
+    #[serde(default)]
+    pub priority: String,
+    #[serde(default)]
+    pub origin: String,
+    #[serde(default)]
+    pub changes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportDay {
+    pub date: String,
+    #[serde(default)]
+    pub created: usize,
+    #[serde(default)]
+    pub updated: usize,
+    #[serde(default)]
+    pub completed: usize,
+    #[serde(default)]
+    pub deleted: usize,
+    #[serde(default)]
+    pub items: Vec<ReportChange>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportTotals {
+    #[serde(default)]
+    pub created: usize,
+    #[serde(default)]
+    pub updated: usize,
+    #[serde(default)]
+    pub completed: usize,
+    #[serde(default)]
+    pub deleted: usize,
+    #[serde(default)]
+    pub tasks: usize,
+    #[serde(default)]
+    pub active_days: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportResponse {
+    pub start_date: String,
+    pub end_date: String,
+    pub totals: ReportTotals,
+    pub days: Vec<ReportDay>,
+    #[serde(default)]
+    pub earliest_log_at: Option<String>,
+    /// 数据源：http（服务端全端）| webdav（本机缓存）
+    #[serde(default)]
+    pub source: String,
+}
+
 // ============ 统一响应 ============
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

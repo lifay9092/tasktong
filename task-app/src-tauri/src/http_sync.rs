@@ -407,6 +407,48 @@ impl HttpSyncEngine {
         Ok(HttpSyncResult { applied: pushed, pulled, server_rev: next_rev, conflicts })
     }
 
+    /// 周报/月报统计：请求服务端 /v1/report（全端共享的权威变更时间线）。
+    pub async fn report(
+        cfg: &HttpSyncConfig,
+        start: &str,
+        end: &str,
+        tz_offset_minutes: i32,
+        category_id: Option<&str>,
+        directory_id: Option<&str>,
+        keyword: Option<&str>,
+    ) -> Result<ReportResponse, String> {
+        let mut url = reqwest::Url::parse(&Self::url(cfg, "v1/report")).map_err(|e| e.to_string())?;
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("start", start);
+            q.append_pair("end", end);
+            q.append_pair("tz_offset_minutes", &tz_offset_minutes.to_string());
+            if let Some(c) = category_id.filter(|s| !s.is_empty()) {
+                q.append_pair("category_id", c);
+            }
+            if let Some(d) = directory_id.filter(|s| !s.is_empty()) {
+                q.append_pair("directory_id", d);
+            }
+            if let Some(k) = keyword.filter(|s| !s.is_empty()) {
+                q.append_pair("keyword", k);
+            }
+        }
+        let resp = Self::client(cfg)?
+            .get(url)
+            .header("Authorization", format!("Bearer {}", cfg.token))
+            .send()
+            .await
+            .map_err(|e| format!("请求周报统计失败: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(Self::error_body(resp).await);
+        }
+        let mut data: Value = resp.json().await.map_err(|e| e.to_string())?;
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert("source".into(), json!("http"));
+        }
+        serde_json::from_value(data).map_err(|e| format!("解析周报统计失败: {e}"))
+    }
+
     pub async fn list_backups(cfg: &HttpSyncConfig) -> Result<Vec<BackupInfo>, String> {
         let resp = Self::client(cfg)?
             .get(Self::url(cfg, "v1/backups"))

@@ -32,6 +32,28 @@ impl Store {
         Ok(store)
     }
 
+    /// 周报/月报统计（WebDAV legacy 模式，从本地 change_logs 聚合）
+    pub fn report_local(
+        &self,
+        start_date: &str,
+        end_date: &str,
+        tz_offset_minutes: i32,
+        category_id: Option<&str>,
+        directory_id: Option<&str>,
+        keyword: Option<&str>,
+    ) -> Result<crate::models::ReportResponse, String> {
+        let conn = self.conn.lock().unwrap();
+        crate::report::query_local_report(
+            &conn,
+            start_date,
+            end_date,
+            tz_offset_minutes,
+            category_id,
+            directory_id,
+            keyword,
+        )
+    }
+
     fn migrate(&self) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
         conn.execute_batch(

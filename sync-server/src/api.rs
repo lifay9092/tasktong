@@ -52,12 +52,28 @@ pub struct SyncQuery {
 
 fn default_limit() -> i64 { 500 }
 
+#[derive(Deserialize)]
+pub struct ReportQuery {
+    /// YYYY-MM-DD（客户端当地日期，闭区间）
+    start: String,
+    end: String,
+    /// 客户端时区相对 UTC 的偏移分钟数（东八区 = 480），默认 480
+    #[serde(default = "default_tz_offset")]
+    tz_offset_minutes: i32,
+    category_id: Option<String>,
+    directory_id: Option<String>,
+    keyword: Option<String>,
+}
+
+fn default_tz_offset() -> i32 { 480 }
+
 pub fn router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/v1/snapshot", get(snapshot_handler))
         .route("/v1/sync", get(pull_handler).post(push_handler))
         .route("/v1/import", post(import_handler))
         .route("/v1/events", get(events_handler))
+        .route("/v1/report", get(report_handler))
         .route("/v1/backups", get(list_backups_handler).post(create_backup_handler))
         .route("/v1/backups/{name}", delete(delete_backup_handler))
         .layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
@@ -221,6 +237,28 @@ async fn events_handler(
         }
     };
     Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+/// 周报/月报按天聚合统计（基于服务端 changes 表，覆盖所有端）
+async fn report_handler(
+    State(state): State<AppState>,
+    Query(q): Query<ReportQuery>,
+) -> Result<Json<ReportResponse>, ApiError> {
+    let start = std::time::Instant::now();
+    let resp = state.store.lock().unwrap().report(
+        &q.start,
+        &q.end,
+        q.tz_offset_minutes,
+        q.category_id.as_deref(),
+        q.directory_id.as_deref(),
+        q.keyword.as_deref(),
+    )?;
+    tracing::debug!(
+        "report {}~{} → 活跃 {} 天 / 新建 {} / 修改 {} / 完成 {} / 耗时 {}ms",
+        q.start, q.end, resp.totals.active_days, resp.totals.created,
+        resp.totals.updated, resp.totals.completed, start.elapsed().as_millis()
+    );
+    Ok(Json(resp))
 }
 
 /// 列出备份

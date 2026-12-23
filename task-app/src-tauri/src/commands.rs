@@ -452,6 +452,69 @@ pub fn resume_shortcut(app: tauri::AppHandle, state: State<'_, AppState>) -> R<(
     ok(())
 }
 
+// ==================== 周报/月报日志统计 ====================
+
+/// 按天聚合指定区间内的任务变更（新建/修改/完成/删除）。
+/// - HTTP 模式：请求服务端 /v1/report（changes 表，全端共享的权威时间线）
+/// - WebDAV 模式：从本机 change_logs 聚合（仅本机缓存可见）
+#[tauri::command]
+pub async fn get_report_logs(
+    state: State<'_, AppState>,
+    start_date: String,
+    end_date: String,
+    category_id: Option<String>,
+    directory_id: Option<String>,
+    keyword: Option<String>,
+) -> R<ReportResponse> {
+    let (backend, cfg, token, tz_offset) = {
+        let store = state.store.lock().unwrap();
+        let settings = store.get_settings()?;
+        (
+            settings.sync.backend.clone(),
+            settings.http.clone(),
+            secure_store::get_token().unwrap_or_default(),
+            chrono::Local::now().offset().local_minus_utc() / 60,
+        )
+    };
+
+    if backend == "http" {
+        if cfg.base_url.trim().is_empty() || token.is_empty() {
+            return Ok(ApiResponse::err("请先配置 HTTP 服务地址和 token"));
+        }
+        match HttpSyncEngine::report(
+            &HttpSyncConfig {
+                base_url: cfg.base_url,
+                token,
+                insecure: cfg.insecure,
+            },
+            &start_date,
+            &end_date,
+            tz_offset,
+            category_id.as_deref(),
+            directory_id.as_deref(),
+            keyword.as_deref(),
+        )
+        .await
+        {
+            Ok(r) => ok(r),
+            Err(e) => Ok(ApiResponse::err(e)),
+        }
+    } else {
+        let store = state.store.lock().unwrap();
+        match store.report_local(
+            &start_date,
+            &end_date,
+            tz_offset,
+            category_id.as_deref(),
+            directory_id.as_deref(),
+            keyword.as_deref(),
+        ) {
+            Ok(r) => ok(r),
+            Err(e) => Ok(ApiResponse::err(e)),
+        }
+    }
+}
+
 // ==================== 文本解析 ====================
 
 #[tauri::command]

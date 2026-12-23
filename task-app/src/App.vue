@@ -14,6 +14,7 @@ import DayTasksDialog from './components/DayTasksDialog.vue'
 import ConflictDialog from './components/ConflictDialog.vue'
 import NotificationCenter from './components/NotificationCenter.vue'
 import StatsDialog from './components/StatsDialog.vue'
+import ReportDialog from './components/ReportDialog.vue'
 import { listen } from '@tauri-apps/api/event'
 import { getVersion } from '@tauri-apps/api/app'
 import { check as checkUpdater, type Update } from '@tauri-apps/plugin-updater'
@@ -124,6 +125,7 @@ const unreadNotices = ref(0)
 const showNotices = ref(false)
 // 数据统计
 const showStats = ref(false)
+const showReport = ref(false)
 
 const quickAdd = ref<InstanceType<typeof QuickAdd>>()
 
@@ -1155,6 +1157,7 @@ function toggleOffset(m: number) {
         通知<span v-if="unreadNotices" class="badge">{{ unreadNotices > 99 ? '99+' : unreadNotices }}</span>
       </button>
       <button @click="showStats = true">统计</button>
+      <button @click="showReport = true">周报/月报</button>
       <button @click="showCategories = true">分类</button>
       <button @click="showTemplates = true">模板</button>
       <button @click="showSubtasks = true">子任务</button>
@@ -1381,6 +1384,14 @@ function toggleOffset(m: number) {
 
     <!-- 数据统计 -->
     <StatsDialog v-if="showStats" :tasks="tasks" :categories="categories" @close="showStats = false" />
+
+    <!-- 周报/月报日志 -->
+    <ReportDialog
+      v-if="showReport"
+      :categories="categories"
+      @open-task="(id) => { showReport = false; onOpenLinkedTask(id) }"
+      @close="showReport = false"
+    />
 
     <!-- 瞬时提示（完整错误详情等，几秒自动消失） -->
     <div v-if="toast" class="app-toast" :class="toast.kind">{{ toast.text }}</div>

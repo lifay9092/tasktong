@@ -231,6 +231,27 @@ impl Store {
         Ok(PushResponse { applied, server_rev, conflicts, applied_revs })
     }
 
+    /// 周报/月报统计：委托 report 模块基于 changes 表聚合
+    pub fn report(
+        &self,
+        start_date: &str,
+        end_date: &str,
+        tz_offset_minutes: i32,
+        category_id: Option<&str>,
+        directory_id: Option<&str>,
+        keyword: Option<&str>,
+    ) -> Result<crate::models::ReportResponse, String> {
+        crate::report::query_report(
+            &self.conn,
+            start_date,
+            end_date,
+            tz_offset_minutes,
+            category_id,
+            directory_id,
+            keyword,
+        )
+    }
+
     /// 全量快照（按类型序列化 entities.data）。
     pub fn snapshot(&self) -> Result<SnapshotResponse, String> {
         let mut out = SnapshotResponse {

@@ -4,6 +4,7 @@ mod api;
 mod backup;
 mod config;
 mod models;
+mod report;
 mod store;
 
 use tracing_subscriber::fmt::writer::MakeWriterExt;

@@ -222,3 +222,45 @@ export interface ViewPrefs {
     scope?: 'dir' | 'all'
   }
 }
+
+/** 周报/月报：单条任务变更 */
+export interface ReportChange {
+  id: string
+  entity_id: string
+  timestamp: string
+  /** created | updated | completed | deleted | restored */
+  action: string
+  task_name: string
+  category_id?: string | null
+  directory_id?: string | null
+  priority?: string
+  origin?: string
+  /** 人类可读的字段变化摘要，如「状态 待办→已完成」 */
+  changes: string[]
+}
+
+export interface ReportDay {
+  date: string
+  created: number
+  updated: number
+  completed: number
+  deleted: number
+  items: ReportChange[]
+}
+
+export interface ReportResponse {
+  start_date: string
+  end_date: string
+  totals: {
+    created: number
+    updated: number
+    completed: number
+    deleted: number
+    tasks: number
+    active_days: number
+  }
+  days: ReportDay[]
+  earliest_log_at?: string | null
+  /** http（服务端全端）| webdav（本机缓存） */
+  source?: string
+}

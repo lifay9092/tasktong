@@ -6,6 +6,7 @@ mod log;
 mod models;
 mod notify;
 mod parse;
+mod report;
 mod secure_store;
 mod sync;
 mod webdav;
@@ -148,6 +149,7 @@ pub fn run() {
             commands::delete_template,
             commands::create_task_from_template,
             commands::parse_task_text,
+            commands::get_report_logs,
             commands::set_global_shortcut,
             commands::set_float_shortcut,
             commands::suspend_shortcut,

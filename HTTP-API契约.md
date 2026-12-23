@@ -160,6 +160,62 @@ data: {}
 - 密码 / 设置不导入。
 
 
+## GET /v1/report
+
+周报/月报日志统计。基于服务端 `changes` 表（全端共享的权威变更时间线）按天聚合任务的新建/修改/完成/删除，供桌面端生成周报/月报。
+
+参数：
+
+| 参数 | 类型 | 说明 |
+|---|---|---|
+| `start` | string | 开始日期 `YYYY-MM-DD`（客户端当地日期，闭区间，必填） |
+| `end` | string | 结束日期 `YYYY-MM-DD`（客户端当地日期，闭区间，必填） |
+| `tz_offset_minutes` | int | 客户端时区相对 UTC 的偏移分钟数（东八区 = 480），默认 `480` |
+| `category_id` | string? | 按分类过滤（可选） |
+| `directory_id` | string? | 按目录过滤（可选） |
+| `keyword` | string? | 按任务名/描述关键字过滤（可选） |
+
+响应：
+
+```json
+{
+  "start_date": "2026-12-15",
+  "end_date": "2026-12-21",
+  "totals": {
+    "created": 5, "updated": 12, "completed": 3, "deleted": 1,
+    "tasks": 8, "active_days": 4
+  },
+  "days": [
+    {
+      "date": "2026-12-15",
+      "created": 2, "updated": 3, "completed": 1, "deleted": 0,
+      "items": [
+        {
+          "id": "change-uuid",
+          "entity_id": "task-uuid",
+          "timestamp": "2026-12-15T01:00:00Z",
+          "action": "created",
+          "task_name": "写周报",
+          "category_id": null,
+          "directory_id": null,
+          "priority": "medium",
+          "origin": "all",
+          "changes": []
+        }
+      ]
+    }
+  ],
+  "earliest_log_at": "2026-11-29T08:00:00Z"
+}
+```
+
+说明：
+- `action`：`created` / `updated` / `completed` / `deleted` / `restored`，按 `entity_id` 历史顺序判定（窗口前的旧任务被修改仍判 `updated`）；
+- `changes`：与同实体上一条 payload 对比的关键字段变化摘要（如「优先级 中→高」「状态 待办→已完成」）；
+- `timestamp` 为发起变更的设备本地时刻（UTC RFC3339），按 `tz_offset_minutes` 换算为当地日期分组；
+- `origin` 恒为 `all`（服务端 `changes` 表不区分来源设备，覆盖所有端）；
+- `earliest_log_at` 为服务端最早任务变更时刻，用于界面提示历史完整性。
+
 ## 备份管理（管理端点，需 Bearer token）
 
 服务端每天自动备份一次数据库（`sync-server-YYYY-MM-DD.db`，VACUUM INTO 一致性快照），仅保留最近 30 天。备份目录默认在数据库同目录 `backups/`，可用 `SYNC_BACKUP_DIR` / `--backup-dir` 覆盖，`SYNC_BACKUP_RETENTION_DAYS` 调整保留天数。
