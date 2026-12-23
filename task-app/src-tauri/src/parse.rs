@@ -22,25 +22,43 @@ fn two(n: u32) -> String {
     format!("{n:02}")
 }
 
-/// 解析 3-3-3 形式的会议号，如 123-456-789 / 123456789
+/// 从文本中提取会议号（如 123-456-789 / 529-8469-2602 / 123456789）。
+/// 规则：
+/// - 仅允许数字与 `-` 组成连续块，遇到其他字符（含空格、中文、冒号）即结束当前块；
+/// - 块内数字须为 9~11 位，且含 `-` 时第一段固定 3 位（腾讯会议号特征），
+///   避免把 `2026-12-05` 这类日期误判为会议号；
+/// - **原样保留**匹配到的会议号，不截断、不重新分组。
 fn find_meeting_id(text: &str) -> Option<String> {
-    let digits: Vec<char> = text.chars().collect();
-    // 找连续 9 位数字（允许中间有 - 或空格）
     let mut buf = String::new();
-    for ch in digits {
-        if ch.is_ascii_digit() {
+    for ch in text.chars() {
+        if ch.is_ascii_digit() || ch == '-' {
             buf.push(ch);
-            if buf.len() == 9 {
-                return Some(format!("{}-{}-{}", &buf[0..3], &buf[3..6], &buf[6..9]));
-            }
-        } else if ch == '-' || ch == ' ' {
-            // 允许分隔符，继续累计
-            continue;
         } else {
+            if let Some(id) = valid_meeting_id(&buf) {
+                return Some(id);
+            }
             buf.clear();
         }
     }
-    None
+    valid_meeting_id(&buf)
+}
+
+/// 校验并返回原样会议号（去掉首尾多余 `-`）
+fn valid_meeting_id(buf: &str) -> Option<String> {
+    let raw = buf.trim_matches('-');
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    let len = digits.len();
+    if !(9..=11).contains(&len) {
+        return None;
+    }
+    // 带分隔符时第一段须为 3 位（腾讯会议号 3-3-3 / 3-4-4 / 3-4-3 等）
+    if raw.contains('-') {
+        let first_len = raw.split('-').next()?.len();
+        if first_len != 3 {
+            return None;
+        }
+    }
+    Some(raw.to_string())
 }
 
 fn find_time(text: &str) -> Option<(i32, u32, u32, u32, u32)> {
@@ -218,5 +236,31 @@ mod tests {
     fn empty_text() {
         let p = parse_task_text("   ");
         assert!(p.name.is_empty());
+    }
+
+    /// 回归：11 位会议号 529-8469-2602 曾被截断为 529-846-926
+    #[test]
+    fn meeting_id_11_digits_preserved_verbatim() {
+        let text = "下午5点周例会，还请准时参加\n会议时间：12月22日 17:00\n腾讯会议：529-8469-2602";
+        let p = parse_task_text(text);
+        assert_eq!(p.description.as_deref(), Some("会议号：529-8469-2602"));
+        assert_eq!(p.due_time.as_deref(), Some("17:00"));
+        assert!(p.due_date.as_deref().unwrap().ends_with("-12-22"));
+    }
+
+    /// 日期/时间不应被误判为会议号
+    #[test]
+    fn date_and_time_not_mistaken_for_meeting_id() {
+        let text = "主题：产品评审会\n腾讯会议：123-456-789\n会议时间：2026-12-05 14:00-15:30\nhttps://meeting.tencent.com/dm/abcdef";
+        let p = parse_task_text(text);
+        assert_eq!(p.name, "产品评审会");
+        assert_eq!(p.description.as_deref(), Some("会议号：123-456-789\nhttps://meeting.tencent.com/dm/abcdef"));
+    }
+
+    /// 无分隔符 9 位会议号仍可识别并原样保留
+    #[test]
+    fn plain_digits_meeting_id() {
+        let p = parse_task_text("会议号：987654321");
+        assert_eq!(p.description.as_deref(), Some("会议号：987654321"));
     }
 }
