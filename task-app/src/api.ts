@@ -75,7 +75,13 @@ export const getReportLogs = (params: {
   category_id?: string | null
   directory_id?: string | null
   keyword?: string | null
-}) => call<ReportResponse>('get_report_logs', params)
+}) => call<ReportResponse>('get_report_logs', {
+  startDate: params.start_date,
+  endDate: params.end_date,
+  categoryId: params.category_id ?? null,
+  directoryId: params.directory_id ?? null,
+  keyword: params.keyword ?? null,
+})
 export const setGlobalShortcut = (accel: string) => call<string>('set_global_shortcut', { accel })
 export const setFloatShortcut = (accel: string) => call<string>('set_float_shortcut', { accel })
 export const suspendShortcut = () => call<null>('suspend_shortcut')
